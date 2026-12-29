@@ -209,7 +209,9 @@ pub fn render_popup(
                 },
             );
             stroke_round(target, input_rect, radii::BUTTON, 1.5, palette.accent_ring);
-            let placeholder = if prompt.assign_clip.is_some() {
+            let placeholder = if prompt.rename_group.is_some() {
+                "Rename group (Enter/Esc)..."
+            } else if prompt.assign_clip.is_some() {
                 "New group for selected clip (Enter/Esc)..."
             } else {
                 "New group name (Enter/Esc)..."

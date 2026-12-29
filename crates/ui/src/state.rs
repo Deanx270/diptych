@@ -235,6 +235,7 @@ pub struct PopupGroup {
 pub struct GroupPrompt {
     pub text: String,
     pub assign_clip: Option<ClipId>,
+    pub rename_group: Option<GroupId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
