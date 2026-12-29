@@ -83,6 +83,14 @@ impl From<ThemeMode> for ConfigTheme {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CopyBufferConfig {
+    pub copy_hotkey: Option<String>,
+    pub paste_hotkey: Option<String>,
+    pub cut_hotkey: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -106,6 +114,7 @@ pub struct AppConfig {
     pub excluded_apps: Vec<String>,
     pub custom_format_allowlist: Vec<String>,
     pub per_app_paste: HashMap<String, String>,
+    pub copy_buffers: [CopyBufferConfig; 3],
 }
 
 impl Default for AppConfig {
@@ -131,6 +140,7 @@ impl Default for AppConfig {
             excluded_apps: Vec::new(),
             custom_format_allowlist: Vec::new(),
             per_app_paste: HashMap::new(),
+            copy_buffers: Default::default(),
         }
     }
 }
@@ -286,5 +296,14 @@ mod tests {
             resolve_db_path_inner(Some(custom), roaming_cfg, Some(exe_dir), local),
             custom.join("diptych.db")
         );
+    }
+
+    #[test]
+    fn legacy_toml_without_copy_buffers_defaults_cleanly() {
+        let cfg: AppConfig = toml::from_str("hotkey = \"Ctrl+/\"\n").unwrap();
+        assert_eq!(cfg.hotkey, "Ctrl+/");
+        assert!(cfg.copy_buffers.iter().all(|b| b.copy_hotkey.is_none()
+            && b.paste_hotkey.is_none()
+            && b.cut_hotkey.is_none()));
     }
 }

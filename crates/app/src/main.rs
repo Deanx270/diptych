@@ -53,8 +53,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HTCAPTION, HTCLIENT,
     HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDI_APPLICATION, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
+    IDI_APPLICATION, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_OK,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW,
+    PostMessageW, PostQuitMessage,
     RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
@@ -73,6 +74,7 @@ use crate::worker::{
 };
 
 const HOTKEY_ID: i32 = 1;
+const HOTKEY_BUFFER_BASE: i32 = 10;
 const TRAY_ID: u32 = 1;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 2;
 const WM_APP_SHOW_POPUP: u32 = WM_APP + 3;
@@ -97,6 +99,7 @@ const MENU_BACKUP_DB: usize = 1011;
 const MENU_COMPACT_DB: usize = 1012;
 const MENU_SAVE_CURRENT: usize = 1013;
 const MENU_RESTORE_DB: usize = 1014;
+const MENU_HOTKEYS: usize = 1015;
 const MENU_SETTINGS: usize = 1009;
 const MENU_QUIT: usize = 1008;
 
@@ -116,8 +119,11 @@ const ROW_MENU_REMOVE_GROUP: usize = 2013;
 const ROW_MENU_TOGGLE_PREVIEW: usize = 2014;
 const ROW_MENU_STORAGE: usize = 2015;
 const ROW_MENU_SETTINGS: usize = 2016;
+const ROW_MENU_RENAME_GROUP: usize = 2017;
 const ROW_MENU_TRANSFORM_BASE: usize = 2100;
 const ROW_MENU_GROUP_BASE: usize = 2200;
+const ROW_MENU_BUF_SAVE_BASE: usize = 2300;
+const ROW_MENU_BUF_PASTE_BASE: usize = 2310;
 
 const MENU_TRANSFORMS: [(&str, TextTransform); 13] = [
     ("UPPER CASE", TextTransform::UpperCase),
@@ -142,7 +148,9 @@ struct RowMenuSnapshot {
     current_group: Option<GroupId>,
     groups: Vec<PopupGroup>,
     groups_open: bool,
+    active_group: Option<GroupId>,
     preview_open: bool,
+    buffers_populated: [bool; 3],
 }
 
 enum RowMenuAction {
@@ -151,10 +159,13 @@ enum RowMenuAction {
     PasteFormat,
     SpecialPaste(TextTransform),
     CopyOnly,
+    SaveToBuffer(usize),
+    PasteFromBuffer(usize),
     TogglePin,
     ToggleGroupsBar,
     NewGroupFromSelection,
     NewEmptyGroup,
+    RenameGroup(GroupId),
     SetGroup(Option<GroupId>),
     Compare,
     Properties,
@@ -168,6 +179,8 @@ enum RowMenuAction {
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
 }
+
+type ClipFormats = Vec<(FormatId, Vec<u8>)>;
 
 #[derive(Debug, Clone, Copy)]
 struct PendingRowDrag {
@@ -216,6 +229,9 @@ struct AppState {
     in_drag: bool,
     in_menu: bool,
     pending_format_picker: Option<(ClipId, Vec<(FormatId, String)>)>,
+    copy_buffers: [Option<ClipFormats>; 3],
+    pending_copy_buffer: Option<usize>,
+    buffer_hotkey_status: Vec<String>,
     undo: UndoQueue,
     worker: WorkerHandle,
     tray: Option<TrayIcon>,
@@ -437,6 +453,7 @@ fn main() {
     let _ = add_clipboard_listener(msg_hwnd);
     let active_hotkey = parse_global_hotkey(&config.hotkey).unwrap_or_default();
     let hotkey_warning = try_register_hotkey(msg_hwnd, &active_hotkey);
+    let buffer_hotkey_status = register_copy_buffer_hotkeys(msg_hwnd, &config.copy_buffers);
 
     let icon = load_app_icon();
     let tooltip = tray_tooltip(&active_hotkey, hotkey_warning.is_some());
@@ -484,6 +501,9 @@ fn main() {
             in_drag: false,
             in_menu: false,
             pending_format_picker: None,
+            copy_buffers: [None, None, None],
+            pending_copy_buffer: None,
+            buffer_hotkey_status,
             undo: UndoQueue::new(UNDO_GRACE_MS),
             worker,
             tray,
@@ -507,6 +527,9 @@ fn main() {
         if let Some(mut state) = cell.borrow_mut().take() {
             flush_all_pending_deletes(&mut state);
             unregister_global_hotkey(state.msg_hwnd, HOTKEY_ID);
+            for offset in 0..9 {
+                unregister_global_hotkey(state.msg_hwnd, HOTKEY_BUFFER_BASE + offset);
+            }
             remove_clipboard_listener(state.msg_hwnd);
             flush_ole_clipboard();
             state.worker.shutdown();
@@ -1028,14 +1051,104 @@ fn hide_popup(state: &mut AppState) {
     }
 }
 
+fn register_copy_buffer_hotkeys(
+    msg_hwnd: WindowHandle,
+    configs: &[crate::config::CopyBufferConfig; 3],
+) -> Vec<String> {
+    let mut status = Vec::new();
+    for (slot, cfg) in configs.iter().enumerate() {
+        let ops = [
+            ("Copy", cfg.copy_hotkey.as_deref(), 0),
+            ("Paste", cfg.paste_hotkey.as_deref(), 1),
+            ("Cut", cfg.cut_hotkey.as_deref(), 2),
+        ];
+        for (label, raw, op) in ops {
+            let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let id = HOTKEY_BUFFER_BASE + (slot as i32) * 3 + op;
+            match parse_global_hotkey(text) {
+                Some(spec) => {
+                    let ok = register_global_hotkey(
+                        msg_hwnd,
+                        id,
+                        spec.modifiers | MOD_NOREPEAT,
+                        u32::from(spec.vk),
+                    )
+                    .is_ok();
+                    status.push(format!(
+                        "Buffer {} {label}: {} ({})",
+                        slot + 1,
+                        spec.label,
+                        if ok { "OK" } else { "in use" }
+                    ));
+                }
+                None => status.push(format!("Buffer {} {label}: invalid '{text}'", slot + 1)),
+            }
+        }
+    }
+    status
+}
+
+fn build_hotkeys_overview(state: &AppState) -> String {
+    let mut lines = Vec::new();
+    let main_status = state.hotkey_warning.as_deref().unwrap_or("registered");
+    lines.push(format!(
+        "Open Popup: {} ({main_status})",
+        state.active_hotkey.label
+    ));
+    lines.push(String::new());
+    lines.push("Copy Buffers:".to_string());
+    for (slot, buf) in state.copy_buffers.iter().enumerate() {
+        let filled = if buf.is_some() { "filled" } else { "empty" };
+        lines.push(format!("  Buffer {}: {filled}", slot + 1));
+    }
+    for s in &state.buffer_hotkey_status {
+        lines.push(format!("  {s}"));
+    }
+    if state.buffer_hotkey_status.is_empty() {
+        lines.push(
+            "  (No global buffer hotkeys set — use right-click or config.toml)".to_string(),
+        );
+    }
+    lines.push(String::new());
+    lines.push("Popup Shortcuts:".to_string());
+    lines.push("  Ctrl+1..9, 0 — Instant paste slot (Shift = plain)".to_string());
+    lines.push("  F3 — Preview · Alt+P — Special Paste · Alt+F — Paste Format".to_string());
+    lines.push("  Alt+D — Compare 2 clips · Alt+Enter — Properties / Edit".to_string());
+    lines.push("  Ctrl+G/M/P/S/A/C/Z — Groups, Move, Pin, Export, All, Copy, Undo".to_string());
+    lines.push("  F7 / Ctrl+F7 — New group · Ctrl+Drag — Upload files only".to_string());
+    lines.push(String::new());
+    lines.push(format!("Config: {}", state.config_path.display()));
+    lines.join("\n")
+}
+
 fn open_group_prompt(state: &mut AppState, assign_clip: Option<ClipId>) {
     state.popup.move_picker_open = false;
     state.popup.group_prompt = Some(GroupPrompt {
         text: String::new(),
         assign_clip,
+        rename_group: None,
     });
     state.popup.caret_visible = true;
     sync_caret_timer(state);
+    invalidate(state.popup_hwnd);
+}
+
+fn open_rename_group_prompt(state: &mut AppState, gid: GroupId) {
+    let current = state.popup.group_name(gid).unwrap_or("").to_string();
+    state.popup.groups_open = true;
+    state.popup.move_picker_open = false;
+    state.popup.special_paste_open = false;
+    state.popup.group_prompt = Some(GroupPrompt {
+        text: current,
+        assign_clip: None,
+        rename_group: Some(gid),
+    });
+    state.popup.caret_visible = true;
+    sync_caret_timer(state);
+    let (w, h) = client_size(state.popup_hwnd);
+    state.popup.clamp_selection(w, h);
     invalidate(state.popup_hwnd);
 }
 
@@ -1344,6 +1457,13 @@ fn handle_worker_events(state: &mut AppState) {
                 }
                 refresh_popup_results(state);
             }
+            WorkerEvent::GroupRenamed { id, name } => {
+                if let Some(g) = state.popup.groups.iter_mut().find(|g| g.id == id) {
+                    g.name = name.clone();
+                }
+                state.popup.status_hint = Some(format!("Renamed group to {name}"));
+                invalidate(state.popup_hwnd);
+            }
             WorkerEvent::GroupDeleted(gid) => {
                 let parent = state.popup.parent_of(gid);
                 state.popup.groups.retain(|g| g.id != gid);
@@ -1636,6 +1756,13 @@ fn handle_worker_events(state: &mut AppState) {
                 state.popup.status_hint = Some("Copied to clipboard".to_string());
                 invalidate(state.popup_hwnd);
             }
+            WorkerEvent::BufferLoaded { slot, formats } => {
+                if slot < state.copy_buffers.len() {
+                    state.copy_buffers[slot] = Some(formats);
+                    state.popup.status_hint = Some(format!("Saved clip to Buffer {}", slot + 1));
+                    invalidate(state.popup_hwnd);
+                }
+            }
             WorkerEvent::CompareLoaded {
                 left_id,
                 right_id,
@@ -1785,6 +1912,32 @@ fn track_row_context_menu(
                 "Copy to Clipboard\tCtrl+C",
                 MF_STRING | if single { 0 } else { MF_GRAYED },
             );
+            let buffers = CreatePopupMenu();
+            if !buffers.is_null() {
+                for slot in 0..3 {
+                    add(
+                        buffers,
+                        ROW_MENU_BUF_SAVE_BASE + slot,
+                        &format!("Save to Buffer {}", slot + 1),
+                        MF_STRING | if single { 0 } else { MF_GRAYED },
+                    );
+                }
+                AppendMenuW(buffers, MF_SEPARATOR, 0, ptr::null());
+                for (slot, &filled) in snap.buffers_populated.iter().enumerate() {
+                    let label = if filled {
+                        format!("Paste Buffer {}", slot + 1)
+                    } else {
+                        format!("Paste Buffer {} (empty)", slot + 1)
+                    };
+                    add(
+                        buffers,
+                        ROW_MENU_BUF_PASTE_BASE + slot,
+                        &label,
+                        MF_STRING | if filled { 0 } else { MF_GRAYED },
+                    );
+                }
+                add_sub(menu, buffers, "Copy Buffers");
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
             add(
                 menu,
@@ -1822,6 +1975,15 @@ fn track_row_context_menu(
                     ROW_MENU_NEW_GROUP_SEL,
                     "New Group from Selection...\tF7",
                     MF_STRING | if single { 0 } else { MF_GRAYED },
+                );
+                let rename_target = snap
+                    .active_group
+                    .or(if single { snap.current_group } else { None });
+                add(
+                    groups,
+                    ROW_MENU_RENAME_GROUP,
+                    "Rename Group...",
+                    MF_STRING | if rename_target.is_some() { 0 } else { MF_GRAYED },
                 );
                 if single && !snap.groups.is_empty() {
                     AppendMenuW(groups, MF_SEPARATOR, 0, ptr::null());
@@ -1927,7 +2089,21 @@ fn track_row_context_menu(
             ROW_MENU_VIEW_GROUPS => Some(RowMenuAction::ToggleGroupsBar),
             ROW_MENU_NEW_GROUP_SEL => Some(RowMenuAction::NewGroupFromSelection),
             ROW_MENU_NEW_GROUP_EMPTY => Some(RowMenuAction::NewEmptyGroup),
+            ROW_MENU_RENAME_GROUP => snap
+                .active_group
+                .or(if snap.ids.len() == 1 {
+                    snap.current_group
+                } else {
+                    None
+                })
+                .map(RowMenuAction::RenameGroup),
             ROW_MENU_REMOVE_GROUP => Some(RowMenuAction::SetGroup(None)),
+            id if (ROW_MENU_BUF_SAVE_BASE..ROW_MENU_BUF_SAVE_BASE + 3).contains(&id) => {
+                Some(RowMenuAction::SaveToBuffer(id - ROW_MENU_BUF_SAVE_BASE))
+            }
+            id if (ROW_MENU_BUF_PASTE_BASE..ROW_MENU_BUF_PASTE_BASE + 3).contains(&id) => {
+                Some(RowMenuAction::PasteFromBuffer(id - ROW_MENU_BUF_PASTE_BASE))
+            }
             ROW_MENU_COMPARE => Some(RowMenuAction::Compare),
             ROW_MENU_PROPERTIES => Some(RowMenuAction::Properties),
             ROW_MENU_EXPORT => Some(RowMenuAction::Export),
@@ -2003,6 +2179,18 @@ fn execute_row_menu_action(state: &mut AppState, action: RowMenuAction, snap: &R
                 state.worker.send(WorkerJob::CopyOnly { id });
             }
         }
+        RowMenuAction::SaveToBuffer(slot) => {
+            if let Some(id) = snap.primary_id {
+                state.worker.send(WorkerJob::CopyToBuffer { id, slot });
+            }
+        }
+        RowMenuAction::PasteFromBuffer(slot) => {
+            if let Some(formats) = state.copy_buffers.get(slot).and_then(Clone::clone) {
+                let target = state.last_foreground;
+                let _ = write_clipboard_formats(state.msg_hwnd, state.registered, &formats);
+                send_paste_for_target(state, target);
+            }
+        }
         RowMenuAction::TogglePin => toggle_selected_pin(state),
         RowMenuAction::ToggleGroupsBar => {
             state.popup.groups_open = !state.popup.groups_open;
@@ -2015,6 +2203,7 @@ fn execute_row_menu_action(state: &mut AppState, action: RowMenuAction, snap: &R
         }
         RowMenuAction::NewGroupFromSelection => open_group_prompt(state, snap.primary_id),
         RowMenuAction::NewEmptyGroup => open_group_prompt(state, None),
+        RowMenuAction::RenameGroup(gid) => open_rename_group_prompt(state, gid),
         RowMenuAction::SetGroup(gid) => {
             if let Some(cid) = snap.primary_id {
                 state.worker.send(WorkerJob::SetClipGroup {
@@ -2092,6 +2281,7 @@ fn show_tray_menu(state: &mut AppState) {
         add(MENU_OPEN, &open_label, MF_STRING);
         add(MENU_STORAGE, "Storage Manager...", MF_STRING);
         add(MENU_SETTINGS, "Settings...", MF_STRING);
+        add(MENU_HOTKEYS, "Global Hotkeys...", MF_STRING);
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         add(
             MENU_PAUSE,
@@ -2217,7 +2407,8 @@ unsafe extern "system" fn msg_wnd_proc(
     match msg {
         WM_CLIPBOARDUPDATE => {
             with_app(|state| {
-                if state.paused {
+                let pending_slot = state.pending_copy_buffer.take();
+                if state.paused && pending_slot.is_none() {
                     return;
                 }
                 if let Ok(Some((raw, privacy))) = read_clipboard_clip(
@@ -2226,13 +2417,31 @@ unsafe extern "system" fn msg_wnd_proc(
                     now_unix_ms(),
                     &state.config.format_policy(),
                 ) {
-                    state.worker.send(WorkerJob::Capture { raw, privacy });
+                    if let Some(slot) = pending_slot
+                        && slot < state.copy_buffers.len()
+                    {
+                        let copied: Vec<(FormatId, Vec<u8>)> = raw
+                            .formats
+                            .iter()
+                            .map(|f| (f.format.clone(), f.data.clone()))
+                            .collect();
+                        if !copied.is_empty() {
+                            state.copy_buffers[slot] = Some(copied);
+                            state.popup.status_hint =
+                                Some(format!("Copied to Buffer {}", slot + 1));
+                            invalidate(state.popup_hwnd);
+                        }
+                    }
+                    if !state.paused {
+                        state.worker.send(WorkerJob::Capture { raw, privacy });
+                    }
                 }
             });
             0
         }
         WM_HOTKEY => {
-            if wparam as i32 == HOTKEY_ID {
+            let hk_id = wparam as i32;
+            if hk_id == HOTKEY_ID {
                 with_app(|state| {
                     if state.settings.recording_hotkey {
                         return;
@@ -2243,6 +2452,37 @@ unsafe extern "system" fn msg_wnd_proc(
                         hide_popup(state);
                     } else {
                         show_popup(state, state.config.placement.into());
+                    }
+                });
+            } else if (HOTKEY_BUFFER_BASE..HOTKEY_BUFFER_BASE + 9).contains(&hk_id) {
+                let idx = (hk_id - HOTKEY_BUFFER_BASE) as usize;
+                let slot = idx / 3;
+                let op = idx % 3;
+                with_app(|state| {
+                    if state.settings.recording_hotkey {
+                        return;
+                    }
+                    let fg = unsafe { GetForegroundWindow() };
+                    let target = WindowHandle::from_raw(fg);
+                    match op {
+                        0 | 2 => {
+                            state.pending_copy_buffer = Some(slot);
+                            let combo = if op == 0 { "Ctrl+C" } else { "Ctrl+X" };
+                            if let Some(spec) = parse_key_combo(combo) {
+                                let _ = send_key_combo(spec.modifiers, spec.vk);
+                            }
+                        }
+                        1 => {
+                            if let Some(formats) = state.copy_buffers[slot].clone() {
+                                let _ = write_clipboard_formats(
+                                    state.msg_hwnd,
+                                    state.registered,
+                                    &formats,
+                                );
+                                send_paste_for_target(state, target);
+                            }
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -2330,6 +2570,21 @@ unsafe extern "system" fn msg_wnd_proc(
         }
         WM_COMMAND => {
             let cmd = wparam & 0xffff;
+            if cmd == MENU_HOTKEYS {
+                let mut text = String::new();
+                let mut owner = ptr::null_mut();
+                with_app(|state| {
+                    text = build_hotkeys_overview(state);
+                    owner = state.msg_hwnd.as_raw();
+                });
+                let body = to_wide_null(&text);
+                let title = to_wide_null("Diptych — Global Hotkeys");
+                // SAFETY: Runs modal MessageBox outside `with_app` so nested messages never re-borrow `APP`.
+                unsafe {
+                    MessageBoxW(owner, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+                }
+                return 0;
+            }
             if cmd == MENU_RESTORE_DB {
                 let mut dialog_ctx = None;
                 with_app(|state| {
@@ -2541,11 +2796,15 @@ unsafe extern "system" fn popup_wnd_proc(
                             if let Some(prompt) = state.popup.group_prompt.take() {
                                 let name = prompt.text.trim().to_string();
                                 if !name.is_empty() {
-                                    state.worker.send(WorkerJob::CreateGroup {
-                                        name,
-                                        parent: state.popup.active_group,
-                                        assign_clip: prompt.assign_clip,
-                                    });
+                                    if let Some(gid) = prompt.rename_group {
+                                        state.worker.send(WorkerJob::RenameGroup { id: gid, name });
+                                    } else {
+                                        state.worker.send(WorkerJob::CreateGroup {
+                                            name,
+                                            parent: state.popup.active_group,
+                                            assign_clip: prompt.assign_clip,
+                                        });
+                                    }
                                 } else {
                                     state.popup.status_hint =
                                         Some("Group name cannot be empty".to_string());
@@ -3235,7 +3494,13 @@ unsafe extern "system" fn popup_wnd_proc(
                         current_group: primary.and_then(|r| r.group_id),
                         groups: state.popup.groups.clone(),
                         groups_open: state.popup.groups_open,
+                        active_group: state.popup.active_group,
                         preview_open: state.popup.preview_open,
+                        buffers_populated: [
+                            state.copy_buffers[0].is_some(),
+                            state.copy_buffers[1].is_some(),
+                            state.copy_buffers[2].is_some(),
+                        ],
                     });
                 } else {
                     snap = Some(RowMenuSnapshot {
@@ -3245,7 +3510,9 @@ unsafe extern "system" fn popup_wnd_proc(
                         current_group: None,
                         groups: Vec::new(),
                         groups_open: state.popup.groups_open,
+                        active_group: state.popup.active_group,
                         preview_open: state.popup.preview_open,
+                        buffers_populated: [false, false, false],
                     });
                 }
                 state.in_menu = true;

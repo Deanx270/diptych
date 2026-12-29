@@ -39,6 +39,10 @@ pub enum WorkerJob {
         parent: Option<GroupId>,
         assign_clip: Option<ClipId>,
     },
+    RenameGroup {
+        id: GroupId,
+        name: String,
+    },
     DeleteGroup(GroupId),
     SetClipPinned {
         id: ClipId,
@@ -94,6 +98,10 @@ pub enum WorkerJob {
     CopyOnly {
         id: ClipId,
     },
+    CopyToBuffer {
+        id: ClipId,
+        slot: usize,
+    },
     LoadCompare {
         left: ClipId,
         right: ClipId,
@@ -132,6 +140,10 @@ pub enum WorkerEvent {
     GroupCreated {
         group: GroupRecord,
         assigned_clip: Option<ClipId>,
+    },
+    GroupRenamed {
+        id: GroupId,
+        name: String,
     },
     GroupDeleted(GroupId),
     ClipPinChanged {
@@ -196,6 +208,10 @@ pub enum WorkerEvent {
         formats: Vec<(FormatId, Vec<u8>)>,
     },
     CopyReady {
+        formats: Vec<(FormatId, Vec<u8>)>,
+    },
+    BufferLoaded {
+        slot: usize,
         formats: Vec<(FormatId, Vec<u8>)>,
     },
     CompareLoaded {
@@ -269,6 +285,15 @@ impl WorkerHandle {
                                 WorkerEvent::GroupCreated { group, assigned_clip: assign_clip },
                             );
                         }
+                        Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                    },
+                    WorkerJob::RenameGroup { id, name } => match store.rename_group(id, &name) {
+                        Ok(true) => emit(
+                            &evt_tx,
+                            notify_hwnd,
+                            WorkerEvent::GroupRenamed { id, name },
+                        ),
+                        Ok(false) => {}
                         Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
                     },
                     WorkerJob::DeleteGroup(gid) => match store.delete_group(gid) {
@@ -533,6 +558,19 @@ impl WorkerHandle {
                         match load_paste_payload(&store, id, false, None) {
                             Ok(formats) if !formats.is_empty() => {
                                 emit(&evt_tx, notify_hwnd, WorkerEvent::CopyReady { formats });
+                            }
+                            Ok(_) => {}
+                            Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err)),
+                        }
+                    }
+                    WorkerJob::CopyToBuffer { id, slot } => {
+                        match load_paste_payload(&store, id, false, None) {
+                            Ok(formats) if !formats.is_empty() => {
+                                emit(
+                                    &evt_tx,
+                                    notify_hwnd,
+                                    WorkerEvent::BufferLoaded { slot, formats },
+                                );
                             }
                             Ok(_) => {}
                             Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err)),
