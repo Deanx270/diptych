@@ -48,7 +48,7 @@ Diptych solves the lag, UI freezes, and storage bloat caused by keeping uncompre
 | Images | `png` (with **`fdeflate`** fast lossless encode), `zune-png` or WIC decode, optional idle **`oxipng`** lossless shrink | Fast capture-time encoding, zero lossy codecs; original `PNG` bytes preserved verbatim when already present. |
 | Non-media compression | `zstd` (lossless) | Shrinks oversized text / HTML / RTF / XML blobs 80–90% in milliseconds while staying byte-for-byte lossless. |
 | File & video thumbnails | Windows Shell **`IShellItemImageFactory`** first, Media Foundation single-frame fallback | Reuses Explorer's thumbnail cache without decoding full videos. |
-| Search | **`nucleo-matcher`** over a compact UTF-8 string slab/arena | Unicode-aware, smart-case fuzzy matching at sub-ms speed with minimal heap fragmentation. |
+| Search | **`frizbee`** (MIT, SIMD Smith-Waterman) over a compact UTF-8 string slab/arena | Pure MIT (avoiding MPL-2.0 `nucleo-matcher`), smart-case/unicode matching, multi-token/negated queries, minimal heap fragmentation. |
 | Hashing | `BLAKE3` | Fast async content addressing & deduplication. |
 | Config | TOML (`serde` + `toml`) | Human-editable, portable-mode friendly. No registry sprawl. |
 | Logging | `tracing`, lazy formatting, off by default | Zero overhead during normal capture/UI paths. |
@@ -200,7 +200,7 @@ PRAGMA busy_timeout = 2000;
 ## 7. Search, Popup & Paste
 
 - **In-memory summary index:** Compact UTF-8 string slab/arena storing `(offset, len)` slices + metadata (`id`, `kind`, `size`, `timestamps`, `pinned`, `group`) — minimal RAM and cache-friendly filtering.
-- **Search:** Synchronous per-keystroke filtering via `nucleo-matcher` plus structured filter prefixes (`img:`, `vid:`, `file:`, `txt:`, `app:`). `/f` full-text hits FTS5 asynchronously with cancellation; `/r` regex runs off-thread.
+- **Search:** Synchronous per-keystroke filtering via `frizbee` plus structured filter prefixes (`img:`, `vid:`, `file:`, `txt:`, `app:`). `/f` full-text hits FTS5 asynchronously with cancellation; `/r` regex runs off-thread.
 - **Paste:** OLE `IDataObject` with delayed rendering for large formats (falling back or calling `OleFlushClipboard()` on quit so pasted data survives app exit), restore previous foreground window, `SendInput` Ctrl+V with layout-correct scan codes + per-app override map. Elevated targets require an optional elevated helper (UIPI cannot be bypassed).
 - **Familiar Ditto shortcuts:** See [DESIGN.md §6](DESIGN.md#6-familiar-shortcuts-ditto-muscle-memory).
 
@@ -216,7 +216,7 @@ PRAGMA busy_timeout = 2000;
 Built **in series**, verifying benchmarks before advancing:
 
 - **Stage 1 (Foundation):** Repo, MIT license, `.gitignore`, `DESIGN.md`, `ARCHITECTURE.md`, `assets/icons/`, Cargo workspace skeleton.
-- **Stage 2 (`core`):** Clip model, format policy rules, BLAKE3 dedupe, retention planner, compact UTF-8 search arena + `nucleo-matcher`, unit tests.
+- **Stage 2 (`core`):** Clip model, format policy rules, BLAKE3 dedupe, retention planner, compact UTF-8 search arena + `frizbee`, unit tests.
 - **Stage 3 (`store`):** SQLite WAL schema, sharded atomic blob store, batched async delete + orphan sweep, retention/maintenance, read-only `Ditto.db` dry-run + importer, store benchmarks.
 - **Stage 4 (`platform-win32` + `capture`):** Message-only clipboard listener, privacy markers, DIB↔PNG verification + `fdeflate`/`zstd`, shell thumbnails (`IShellItemImageFactory`), temp-path detection, tray icon, `RegisterHotKey`, focus/UIA caret tracking, paste injection.
 - **Stage 5 (`ui` + `app` — MVP):** Direct2D/DirectWrite/DirectComposition theme engine (`DESIGN.md` Dark/Light + `WM_SETTINGCHANGE`), resident popup + preview pane, **remastered Storage Manager (one-row-per-clip + Undo sweep)**, basic Settings, CLI single-instance, `winresource` icon embedding, MVP benchmark report.
