@@ -31,6 +31,29 @@ struct DecodedPng {
     bit_depth: BitDepth,
 }
 
+/// Encodes top-down 32-bit BGRA pixels (e.g. from Shell thumbnails) into lossless PNG.
+#[must_use]
+pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if width == 0 || height == 0 || bgra.len() != expected {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(expected);
+    for px in bgra.as_chunks::<4>().0 {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = Encoder::new(&mut out, width, height);
+        encoder.set_color(ColorType::Rgba);
+        encoder.set_depth(BitDepth::Eight);
+        encoder.set_compression(Compression::Fast);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&rgba).ok()?;
+    }
+    Some(out)
+}
+
 /// Losslessly encodes a standard 24/32-bit DIB into canonical PNG using fast compression.
 ///
 /// Returns `None` for exotic formats (paletted, compressed, or embedded/linked ICC profiles) so
