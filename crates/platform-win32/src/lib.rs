@@ -11,7 +11,9 @@ pub use clipboard::{
     write_clipboard_formats,
 };
 pub use error::Win32Error;
-pub use hotkey::{HotkeySpec, format_hotkey, parse_global_hotkey, parse_key_combo};
+pub use hotkey::{
+    HotkeySpec, format_hotkey, format_modifier_prefix, parse_global_hotkey, parse_key_combo,
+};
 pub use window::{
     PopupAnchorMode, SingleInstanceGuard, TrayIcon, WindowHandle, add_clipboard_listener,
     caret_or_cursor_point, clamp_window_to_monitor, from_wide_null, is_local_fixed_drive,

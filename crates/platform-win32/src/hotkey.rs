@@ -92,6 +92,25 @@ pub fn format_hotkey(modifiers: u32, vk: u16) -> Option<String> {
     Some(parts.join("+"))
 }
 
+/// Formats currently held modifiers while a user is pressing a shortcut chord.
+#[must_use]
+pub fn format_modifier_prefix(modifiers: u32) -> Option<String> {
+    let mut parts = Vec::with_capacity(4);
+    if modifiers & MOD_CONTROL != 0 {
+        parts.push("Ctrl");
+    }
+    if modifiers & MOD_SHIFT != 0 {
+        parts.push("Shift");
+    }
+    if modifiers & MOD_ALT != 0 {
+        parts.push("Alt");
+    }
+    if modifiers & MOD_WIN != 0 {
+        parts.push("Win");
+    }
+    (!parts.is_empty()).then(|| format!("{}+...", parts.join("+")))
+}
+
 fn parse_vk(lower: &str) -> Option<u16> {
     if lower.len() == 1 {
         let ch = lower.as_bytes()[0];
@@ -186,6 +205,16 @@ mod tests {
         assert_eq!(fn_key.modifiers, 0);
         assert_eq!(fn_key.vk, 0x78);
         assert_eq!(fn_key.label, "F9");
+    }
+
+    #[test]
+    fn formats_live_modifier_prefix_while_holding_keys() {
+        assert_eq!(format_modifier_prefix(0), None);
+        assert_eq!(format_modifier_prefix(MOD_CONTROL).as_deref(), Some("Ctrl+..."));
+        assert_eq!(
+            format_modifier_prefix(MOD_CONTROL | MOD_SHIFT | MOD_ALT).as_deref(),
+            Some("Ctrl+Shift+Alt+...")
+        );
     }
 
     #[test]
