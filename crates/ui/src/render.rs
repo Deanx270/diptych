@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use diptych_core::{ClipId, format_bytes};
+use diptych_core::{ClipId, ClipKind, format_bytes};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, ID2D1Bitmap, ID2D1HwndRenderTarget,
@@ -11,12 +11,12 @@ use crate::d2d::{
     draw_text, fill_rect, fill_round, stroke_round,
 };
 use crate::state::{
-    FilterChip, POPUP_FOOTER_HEIGHT, POPUP_HEADER_HEIGHT, POPUP_ROW_HEIGHT, PopupState,
-    PreviewContent, RectF, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT, STORAGE_FOOTER_HEIGHT,
-    STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, StorageChip, StorageState, popup_chip_rects,
-    popup_list_rect, popup_paste_button_rect, popup_preview_rect, popup_preview_toggle_rect,
-    popup_storage_link_rect, quick_slot_label, storage_chip_rects, storage_delete_button_rect,
-    storage_select_visible_rect, storage_undo_button_rect,
+    FilterChip, POPUP_FOOTER_HEIGHT, POPUP_HEADER_HEIGHT, POPUP_SLOT_GUTTER, POPUP_TEXT_ROW_DOUBLE,
+    PopupState, PreviewContent, RectF, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT,
+    STORAGE_FOOTER_HEIGHT, STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, StorageChip, StorageState,
+    popup_chip_rects, popup_list_rect, popup_paste_button_rect, popup_preview_rect,
+    popup_preview_toggle_rect, popup_storage_link_rect, quick_slot_label, storage_chip_rects,
+    storage_delete_button_rect, storage_select_visible_rect, storage_undo_button_rect,
 };
 use crate::theme::{ThemePalette, radii, spacing};
 
@@ -49,21 +49,21 @@ pub fn render_popup(
 
     draw_brand_mark(
         target,
-        RectF::new(spacing::MD, 12.0, spacing::MD + 28.0, 40.0),
+        RectF::new(spacing::SM + 2.0, 12.0, spacing::SM + 26.0, 36.0),
         palette,
     );
 
-    let search_rect = RectF::new(spacing::MD + 36.0, 10.0, width - spacing::MD, 42.0);
-    fill_round(target, search_rect, radii::WELL, palette.bg_sunken);
-    stroke_round(target, search_rect, radii::WELL, 1.5, palette.accent_ring);
-
-    let placeholder = if state.preview_open {
-        "Search clips, apps, img: / vid: / /f..."
+    let search_rect = RectF::new(spacing::SM + 34.0, 9.0, width - spacing::SM - 2.0, 39.0);
+    let search_fill = if palette.is_dark {
+        palette.bg_sunken
     } else {
-        "Search clips, img:, vid:, /f..."
+        palette.bg_surface
     };
+    fill_round(target, search_rect, radii::WELL, search_fill);
+    stroke_round(target, search_rect, radii::WELL, 1.25, palette.border_strong);
+
     let (search_text, search_color) = if state.query.is_empty() {
-        (placeholder, palette.text_muted)
+        ("Search...", palette.text_muted)
     } else {
         (state.query.as_str(), palette.text_primary)
     };
@@ -74,27 +74,29 @@ pub fn render_popup(
         RectF::new(
             search_rect.left + 10.0,
             search_rect.top,
-            search_rect.right - 64.0,
+            search_rect.right - if state.always_on_top { 56.0 } else { 10.0 },
             search_rect.bottom,
         ),
         TextStyle::Input,
         TextAlign::Leading,
         search_color,
     );
-    draw_text(
-        target,
-        res,
-        if state.always_on_top { "PINNED" } else { "Ctrl+`" },
-        RectF::new(
-            search_rect.right - 62.0,
-            search_rect.top,
-            search_rect.right - 10.0,
-            search_rect.bottom,
-        ),
-        TextStyle::Meta,
-        TextAlign::Trailing,
-        palette.accent_text,
-    );
+    if state.always_on_top {
+        draw_text(
+            target,
+            res,
+            "PIN",
+            RectF::new(
+                search_rect.right - 46.0,
+                search_rect.top,
+                search_rect.right - 10.0,
+                search_rect.bottom,
+            ),
+            TextStyle::Meta,
+            TextAlign::Trailing,
+            palette.accent_text,
+        );
+    }
 
     for (chip, rect) in popup_chip_rects() {
         draw_chip(
@@ -124,6 +126,16 @@ pub fn render_popup(
         render_preview_pane(target, res, palette, state, preview_rect, width, height);
     }
 
+    let show_slots = state.should_show_slots();
+    draw_line(
+        target,
+        list_rect.left + POPUP_SLOT_GUTTER,
+        list_rect.top,
+        list_rect.left + POPUP_SLOT_GUTTER,
+        list_rect.bottom,
+        palette.border_subtle,
+    );
+
     if state.rows.is_empty() {
         draw_text(
             target,
@@ -135,59 +147,47 @@ pub fn render_popup(
             palette.text_muted,
         );
     } else {
-        let visible_rows = (list_rect.height() / POPUP_ROW_HEIGHT).ceil() as usize + 1;
-        for (offset, row) in state
-            .rows
-            .iter()
-            .skip(state.scroll_offset)
-            .take(visible_rows)
-            .enumerate()
-        {
-            let idx = state.scroll_offset + offset;
-            let top = list_rect.top + offset as f32 * POPUP_ROW_HEIGHT;
-            let row_rect = RectF::new(list_rect.left, top, list_rect.right, top + POPUP_ROW_HEIGHT);
-            if row_rect.top >= list_rect.bottom {
-                break;
-            }
+        for (draw_i, (idx, row_rect)) in state.visible_layout(width, height).into_iter().enumerate() {
+            let row = &state.rows[idx];
             let selected = idx == state.selected;
+            let clipped_bottom = row_rect.bottom.min(list_rect.bottom);
+            let paint_rect = RectF::new(row_rect.left, row_rect.top, row_rect.right, clipped_bottom);
             if selected {
-                fill_rect(target, row_rect, palette.accent_tint);
+                fill_rect(target, paint_rect, palette.accent_tint);
                 stroke_round(
                     target,
                     RectF::new(
-                        row_rect.left + 2.0,
-                        row_rect.top + 1.0,
-                        row_rect.right - 2.0,
-                        row_rect.bottom - 1.0,
+                        paint_rect.left + 1.0,
+                        paint_rect.top + 1.0,
+                        paint_rect.right - 1.0,
+                        paint_rect.bottom - 1.0,
                     ),
                     radii::ROW,
                     1.5,
                     palette.accent_ring,
                 );
-            }
-            if offset > 0 && !selected {
+            } else if draw_i > 0 {
                 draw_line(
                     target,
-                    row_rect.left + spacing::MD,
+                    row_rect.left + POPUP_SLOT_GUTTER,
                     row_rect.top,
-                    row_rect.right - spacing::MD,
+                    row_rect.right,
                     row_rect.top,
                     palette.border_subtle,
                 );
             }
 
-            let slot_rect = RectF::new(
-                row_rect.left + 4.0,
-                row_rect.top,
-                row_rect.left + 20.0,
-                row_rect.bottom,
-            );
-            if let Some(slot) = quick_slot_label(idx) {
+            if show_slots && let Some(slot) = quick_slot_label(idx) {
                 draw_text(
                     target,
                     res,
                     slot,
-                    slot_rect,
+                    RectF::new(
+                        row_rect.left,
+                        row_rect.top,
+                        row_rect.left + POPUP_SLOT_GUTTER,
+                        paint_rect.bottom,
+                    ),
                     TextStyle::Meta,
                     TextAlign::Center,
                     if selected {
@@ -198,61 +198,100 @@ pub fn render_popup(
                 );
             }
 
-            let thumb_rect = RectF::new(
-                row_rect.left + 22.0,
-                row_rect.top + 7.0,
-                row_rect.left + 62.0,
-                row_rect.top + 47.0,
-            );
-            draw_thumb_or_badge(
-                target,
-                res,
-                thumb_rect,
-                thumbs.get(&row.id),
-                row.kind.badge(),
-                selected,
-                palette,
+            let content_left = row_rect.left + POPUP_SLOT_GUTTER + spacing::SM;
+            let content_right = row_rect.right - spacing::SM;
+            let content_rect = RectF::new(
+                content_left,
+                row_rect.top + 4.0,
+                content_right,
+                paint_rect.bottom - 4.0,
             );
 
-            let text_left = thumb_rect.right + spacing::SM + 2.0;
-            let size_right = row_rect.right - spacing::MD;
-            let title_right = size_right - 68.0;
-            draw_text(
-                target,
-                res,
-                &row.preview,
-                RectF::new(text_left, row_rect.top + 7.0, title_right, row_rect.top + 28.0),
-                TextStyle::BodyStrong,
-                TextAlign::Leading,
-                palette.text_primary,
-            );
-            let meta = if row.pinned {
-                format!("Pinned · {} · {}", row.source_app, row.age_label)
-            } else {
-                format!("{} · {}", row.source_app, row.age_label)
-            };
-            draw_text(
-                target,
-                res,
-                &meta,
-                RectF::new(text_left, row_rect.top + 28.0, title_right, row_rect.top + 47.0),
-                TextStyle::Meta,
-                TextAlign::Leading,
-                if selected {
-                    palette.accent_tint_text
-                } else {
-                    palette.text_muted
-                },
-            );
-            draw_text(
-                target,
-                res,
-                &format_bytes(row.size_bytes),
-                RectF::new(title_right + 4.0, row_rect.top, size_right, row_rect.bottom),
-                TextStyle::Meta,
-                TextAlign::Trailing,
-                palette.text_secondary,
-            );
+            match row.kind {
+                ClipKind::Image | ClipKind::Mixed => {
+                    if let Some(bmp) = thumbs.get(&row.id) {
+                        // SAFETY: Valid bitmap created against this render target.
+                        let size = unsafe { bmp.GetSize() };
+                        let dest = fit_bitmap_leading(
+                            size.width.max(1.0) as u32,
+                            size.height.max(1.0) as u32,
+                            content_rect,
+                        );
+                        unsafe {
+                            target.DrawBitmap(
+                                bmp,
+                                Some(&d2d_rect(dest)),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        }
+                    } else {
+                        draw_text(
+                            target,
+                            res,
+                            &row.preview,
+                            content_rect,
+                            TextStyle::Body,
+                            TextAlign::Leading,
+                            palette.text_muted,
+                        );
+                    }
+                }
+                ClipKind::Video => {
+                    let thumb_box = RectF::new(
+                        content_rect.left,
+                        content_rect.top,
+                        (content_rect.left + 72.0).min(content_rect.right),
+                        content_rect.bottom,
+                    );
+                    if let Some(bmp) = thumbs.get(&row.id) {
+                        let size = unsafe { bmp.GetSize() };
+                        let dest = fit_bitmap_leading(
+                            size.width.max(1.0) as u32,
+                            size.height.max(1.0) as u32,
+                            thumb_box,
+                        );
+                        unsafe {
+                            target.DrawBitmap(
+                                bmp,
+                                Some(&d2d_rect(dest)),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        }
+                    } else {
+                        fill_round(target, thumb_box, radii::THUMB, palette.bg_sunken);
+                    }
+                    let label_left = thumb_box.right + spacing::SM;
+                    draw_text(
+                        target,
+                        res,
+                        &row.preview,
+                        RectF::new(label_left, content_rect.top, content_rect.right, content_rect.bottom),
+                        TextStyle::Body,
+                        TextAlign::Leading,
+                        palette.text_primary,
+                    );
+                }
+                ClipKind::Text | ClipKind::Files => {
+                    let style = if row_rect.height() >= POPUP_TEXT_ROW_DOUBLE - 1.0 {
+                        TextStyle::BodyWrap
+                    } else {
+                        TextStyle::Body
+                    };
+                    draw_text(
+                        target,
+                        res,
+                        &row.preview,
+                        content_rect,
+                        style,
+                        TextAlign::Leading,
+                        palette.text_primary,
+                    );
+                }
+            }
         }
     }
 
@@ -263,17 +302,12 @@ pub fn render_popup(
         palette.bg_elevated,
     );
     draw_line(target, 0.0, footer_top, width, footer_top, palette.border_subtle);
-    let default_hint = if state.preview_open {
-        "Enter Paste · Shift+Enter Plain · Ctrl+1–0 Quick · Esc Close"
-    } else {
-        "Enter Paste · Ctrl+1–0 Quick · Esc Close"
-    };
-    let hint = state.status_hint.as_deref().unwrap_or(default_hint);
+    let hint = state.status_hint.as_deref().unwrap_or("");
     draw_text(
         target,
         res,
         hint,
-        RectF::new(spacing::MD, footer_top, width - 158.0, height),
+        RectF::new(spacing::SM + 2.0, footer_top, width - 140.0, height),
         TextStyle::Meta,
         TextAlign::Leading,
         palette.text_muted,
@@ -415,10 +449,25 @@ fn render_preview_pane(
     }
 
     if let Some(row) = state.selected_row() {
+        let meta = format!("{} · {} · {}", row.source_app, row.age_label, format_bytes(row.size_bytes));
+        draw_text(
+            target,
+            res,
+            &meta,
+            RectF::new(
+                content_rect.left,
+                content_rect.bottom - 42.0,
+                content_rect.right,
+                content_rect.bottom - 22.0,
+            ),
+            TextStyle::Meta,
+            TextAlign::Leading,
+            palette.text_secondary,
+        );
         let info = if !state.preview_formats.is_empty() {
             state.preview_formats.join(" · ")
         } else {
-            format!("{} · {}", format_bytes(row.size_bytes), row.kind.badge())
+            row.kind.badge().to_string()
         };
         draw_text(
             target,
@@ -426,7 +475,7 @@ fn render_preview_pane(
             &info,
             RectF::new(
                 content_rect.left,
-                content_rect.bottom - 24.0,
+                content_rect.bottom - 22.0,
                 content_rect.right,
                 content_rect.bottom,
             ),
@@ -817,7 +866,12 @@ fn draw_thumb_or_badge(
     if let Some(bmp) = bitmap {
         // SAFETY: Valid bitmap created against this render target; GetSize is read-only.
         let size = unsafe { bmp.GetSize() };
-        let dest = fit_bitmap_rect(size.width.max(1.0) as u32, size.height.max(1.0) as u32, rect, 2.0);
+        let dest = fit_bitmap_rect(
+            size.width.max(1.0) as u32,
+            size.height.max(1.0) as u32,
+            rect,
+            2.0,
+        );
         unsafe {
             target.DrawBitmap(
                 bmp,
@@ -879,21 +933,21 @@ fn draw_chip(
 
 fn draw_brand_mark(target: &ID2D1HwndRenderTarget, rect: RectF, palette: &ThemePalette) {
     fill_round(target, rect, radii::THUMB, palette.brand_deep);
-    let pad = 5.0;
+    let pad = 4.0;
     let back = RectF::new(
-        rect.left + pad + 5.0,
+        rect.left + pad + 4.0,
         rect.top + pad,
         rect.right - pad,
-        rect.bottom - pad - 5.0,
+        rect.bottom - pad - 4.0,
     );
     let front = RectF::new(
         rect.left + pad,
-        rect.top + pad + 5.0,
-        rect.right - pad - 5.0,
+        rect.top + pad + 4.0,
+        rect.right - pad - 4.0,
         rect.bottom - pad,
     );
-    stroke_round(target, back, 2.5, 2.2, ThemePalette::DARK.bg_surface);
-    stroke_round(target, front, 2.5, 2.2, palette.on_accent);
+    stroke_round(target, back, 2.0, 2.0, ThemePalette::DARK.bg_surface);
+    stroke_round(target, front, 2.0, 2.0, palette.on_accent);
 }
 
 fn fit_bitmap_rect(img_w: u32, img_h: u32, bounds: RectF, pad: f32) -> RectF {
@@ -908,4 +962,17 @@ fn fit_bitmap_rect(img_w: u32, img_h: u32, bounds: RectF, pad: f32) -> RectF {
     let left = bounds.left + (bounds.width() - w) * 0.5;
     let top = bounds.top + (bounds.height() - h) * 0.5;
     RectF::new(left, top, left + w, top + h)
+}
+
+fn fit_bitmap_leading(img_w: u32, img_h: u32, bounds: RectF) -> RectF {
+    let avail_w = bounds.width().max(1.0);
+    let avail_h = bounds.height().max(1.0);
+    if img_w == 0 || img_h == 0 {
+        return bounds;
+    }
+    let scale = (avail_w / img_w as f32).min(avail_h / img_h as f32);
+    let w = img_w as f32 * scale;
+    let h = img_h as f32 * scale;
+    let top = bounds.top + (avail_h - h) * 0.5;
+    RectF::new(bounds.left, top, bounds.left + w, top + h)
 }

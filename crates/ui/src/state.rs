@@ -1,15 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use diptych_core::{ClipId, ClipKind, format_bytes};
 
 use crate::theme::spacing;
 
-pub const POPUP_COMPACT_WIDTH: f32 = 460.0;
-pub const POPUP_EXPANDED_WIDTH: f32 = 820.0;
-pub const POPUP_HEIGHT: f32 = 540.0;
-pub const POPUP_HEADER_HEIGHT: f32 = 86.0;
-pub const POPUP_FOOTER_HEIGHT: f32 = 34.0;
-pub const POPUP_ROW_HEIGHT: f32 = 54.0;
+pub const POPUP_COMPACT_WIDTH: f32 = 376.0;
+pub const POPUP_EXPANDED_WIDTH: f32 = 760.0;
+pub const POPUP_HEIGHT: f32 = 468.0;
+pub const POPUP_HEADER_HEIGHT: f32 = 78.0;
+pub const POPUP_FOOTER_HEIGHT: f32 = 30.0;
+pub const POPUP_TEXT_ROW_SINGLE: f32 = 34.0;
+pub const POPUP_TEXT_ROW_DOUBLE: f32 = 50.0;
+pub const POPUP_IMG_ROW_MIN: f32 = 36.0;
+pub const POPUP_IMG_ROW_MAX: f32 = 68.0;
+pub const POPUP_SLOT_GUTTER: f32 = 22.0;
 
 pub const STORAGE_WIDTH: f32 = 900.0;
 pub const STORAGE_HEIGHT: f32 = 600.0;
@@ -225,6 +229,7 @@ pub struct PopupState {
     pub query: String,
     pub chip: FilterChip,
     pub rows: Vec<PopupRow>,
+    pub thumb_dims: HashMap<ClipId, (u32, u32)>,
     pub selected: usize,
     pub scroll_offset: usize,
     pub always_on_top: bool,
@@ -246,6 +251,11 @@ impl PopupState {
     }
 
     #[must_use]
+    pub fn should_show_slots(&self) -> bool {
+        self.chip == FilterChip::All && self.query.trim().is_empty()
+    }
+
+    #[must_use]
     pub fn effective_query(&self) -> String {
         format!("{}{}", self.chip.query_prefix(), self.query)
     }
@@ -255,7 +265,49 @@ impl PopupState {
         self.rows.get(self.selected)
     }
 
-    pub fn clamp_selection(&mut self, visible_rows: usize) {
+    #[must_use]
+    pub fn row_height(&self, row: &PopupRow, list_width: f32) -> f32 {
+        match row.kind {
+            ClipKind::Image | ClipKind::Mixed => {
+                if let Some(&(w, h)) = self.thumb_dims.get(&row.id)
+                    && w > 0
+                    && h > 0
+                {
+                    let content_w = (list_width - POPUP_SLOT_GUTTER - spacing::SM * 2.0).max(80.0);
+                    let scaled_h = content_w * (h as f32 / w as f32);
+                    return (scaled_h + 10.0).clamp(POPUP_IMG_ROW_MIN, POPUP_IMG_ROW_MAX);
+                }
+                POPUP_TEXT_ROW_SINGLE
+            }
+            ClipKind::Video => POPUP_IMG_ROW_MAX.min(54.0),
+            ClipKind::Text => {
+                if row.preview.chars().count() > 46 {
+                    POPUP_TEXT_ROW_DOUBLE
+                } else {
+                    POPUP_TEXT_ROW_SINGLE
+                }
+            }
+            ClipKind::Files => POPUP_TEXT_ROW_SINGLE,
+        }
+    }
+
+    #[must_use]
+    pub fn visible_layout(&self, width: f32, height: f32) -> Vec<(usize, RectF)> {
+        let list_rect = popup_list_rect(width, height, self.preview_open);
+        let mut y = list_rect.top;
+        let mut out = Vec::new();
+        for (idx, row) in self.rows.iter().enumerate().skip(self.scroll_offset) {
+            if y >= list_rect.bottom {
+                break;
+            }
+            let h = self.row_height(row, list_rect.width());
+            out.push((idx, RectF::new(list_rect.left, y, list_rect.right, y + h)));
+            y += h;
+        }
+        out
+    }
+
+    pub fn clamp_selection(&mut self, width: f32, height: f32) {
         if self.rows.is_empty() {
             self.selected = 0;
             self.scroll_offset = 0;
@@ -264,35 +316,42 @@ impl PopupState {
         if self.selected >= self.rows.len() {
             self.selected = self.rows.len() - 1;
         }
-        if visible_rows == 0 {
-            return;
-        }
         if self.selected < self.scroll_offset {
             self.scroll_offset = self.selected;
-        } else if self.selected >= self.scroll_offset + visible_rows {
-            self.scroll_offset = self.selected + 1 - visible_rows;
+            return;
+        }
+        let list_rect = popup_list_rect(width, height, self.preview_open);
+        let list_h = list_rect.height().max(POPUP_TEXT_ROW_SINGLE);
+        while self.scroll_offset < self.selected {
+            let mut sum = 0.0;
+            for row in &self.rows[self.scroll_offset..=self.selected] {
+                sum += self.row_height(row, list_rect.width());
+            }
+            if sum <= list_h {
+                break;
+            }
+            self.scroll_offset += 1;
         }
     }
 
-    pub fn move_selection(&mut self, delta: isize, visible_rows: usize) {
+    pub fn move_selection(&mut self, delta: isize, width: f32, height: f32) {
         if self.rows.is_empty() {
             return;
         }
         let next = (self.selected as isize + delta).clamp(0, self.rows.len() as isize - 1);
         self.selected = next as usize;
-        self.clamp_selection(visible_rows);
+        self.clamp_selection(width, height);
     }
 
     #[must_use]
     pub fn visible_thumb_ids(&self, width: f32, height: f32) -> Vec<ClipId> {
-        let list_rect = popup_list_rect(width, height, self.preview_open);
-        let visible_rows = (list_rect.height() / POPUP_ROW_HEIGHT).ceil() as usize + 1;
-        self.rows
-            .iter()
-            .skip(self.scroll_offset)
-            .take(visible_rows)
-            .filter(|r| matches!(r.kind, ClipKind::Image | ClipKind::Video | ClipKind::Mixed))
-            .map(|r| r.id)
+        self.visible_layout(width, height)
+            .into_iter()
+            .filter_map(|(idx, _)| {
+                let row = &self.rows[idx];
+                matches!(row.kind, ClipKind::Image | ClipKind::Video | ClipKind::Mixed)
+                    .then_some(row.id)
+            })
             .collect()
     }
 
@@ -317,10 +376,10 @@ impl PopupState {
         }
         let list_rect = popup_list_rect(width, height, self.preview_open);
         if list_rect.contains(x, y) {
-            let local_y = y - list_rect.top;
-            let row_idx = self.scroll_offset + (local_y / POPUP_ROW_HEIGHT) as usize;
-            if row_idx < self.rows.len() {
-                return Some(PopupHit::Row(row_idx));
+            for (idx, rect) in self.visible_layout(width, height) {
+                if rect.contains(x, y) {
+                    return Some(PopupHit::Row(idx));
+                }
             }
         }
         None
@@ -330,7 +389,7 @@ impl PopupState {
 #[must_use]
 pub fn popup_list_rect(width: f32, height: f32, preview_open: bool) -> RectF {
     let right = if preview_open {
-        (width * 0.56).round()
+        (width * 0.50).round()
     } else {
         width
     };
@@ -345,7 +404,7 @@ pub fn popup_list_rect(width: f32, height: f32, preview_open: bool) -> RectF {
 #[must_use]
 pub fn popup_preview_rect(width: f32, height: f32, preview_open: bool) -> RectF {
     let left = if preview_open {
-        (width * 0.56).round()
+        (width * 0.50).round()
     } else {
         width
     };
@@ -359,15 +418,15 @@ pub fn popup_preview_rect(width: f32, height: f32, preview_open: bool) -> RectF 
 
 #[must_use]
 pub fn popup_chip_rects() -> Vec<(FilterChip, RectF)> {
-    let mut x = spacing::MD;
-    let top = 50.0;
-    let bottom = 76.0;
+    let mut x = spacing::SM + 2.0;
+    let top = 47.0;
+    let bottom = 70.0;
     FilterChip::ALL
         .into_iter()
         .map(|chip| {
-            let w = (chip.label().len() as f32 * 7.6 + 22.0).max(48.0);
+            let w = (chip.label().len() as f32 * 7.2 + 18.0).max(40.0);
             let rect = RectF::new(x, top, x + w, bottom);
-            x += w + spacing::SM - 2.0;
+            x += w + 5.0;
             (chip, rect)
         })
         .collect()
@@ -387,9 +446,9 @@ pub fn popup_paste_button_rect(width: f32, height: f32) -> RectF {
 #[must_use]
 pub fn popup_storage_link_rect(width: f32, height: f32) -> RectF {
     RectF::new(
-        width - 66.0,
+        width - 58.0,
         height - POPUP_FOOTER_HEIGHT,
-        width - spacing::MD,
+        width - spacing::SM - 2.0,
         height,
     )
 }
@@ -397,9 +456,9 @@ pub fn popup_storage_link_rect(width: f32, height: f32) -> RectF {
 #[must_use]
 pub fn popup_preview_toggle_rect(width: f32, height: f32) -> RectF {
     RectF::new(
-        width - 150.0,
+        width - 134.0,
         height - POPUP_FOOTER_HEIGHT,
-        width - 72.0,
+        width - 64.0,
         height,
     )
 }
@@ -618,6 +677,31 @@ mod tests {
     }
 
     #[test]
+    fn slots_show_only_on_unfiltered_all() {
+        let mut state = PopupState::default();
+        assert!(state.should_show_slots());
+        state.chip = FilterChip::Images;
+        assert!(!state.should_show_slots());
+        state.chip = FilterChip::All;
+        state.query = "foo".to_string();
+        assert!(!state.should_show_slots());
+    }
+
+    #[test]
+    fn wide_image_rows_adapt_height_to_aspect_ratio() {
+        let mut state = PopupState {
+            rows: vec![row(1, ClipKind::Image, 1000), row(2, ClipKind::Image, 1000)],
+            ..PopupState::default()
+        };
+        state.thumb_dims.insert(ClipId(1), (1000, 100));
+        state.thumb_dims.insert(ClipId(2), (800, 800));
+        let banner_h = state.row_height(&state.rows[0], 360.0);
+        let square_h = state.row_height(&state.rows[1], 360.0);
+        assert!(banner_h < square_h);
+        assert!(square_h <= POPUP_IMG_ROW_MAX);
+    }
+
+    #[test]
     fn quick_slot_mapping_covers_one_through_zero() {
         assert_eq!(quick_slot_label(0), Some("1"));
         assert_eq!(quick_slot_label(8), Some("9"));
@@ -638,7 +722,7 @@ mod tests {
         assert!(!state.preview_open);
         assert_eq!(state.desired_width(), POPUP_COMPACT_WIDTH);
 
-        state.move_selection(1, 5);
+        state.move_selection(1, POPUP_COMPACT_WIDTH, POPUP_HEIGHT);
         assert_eq!(state.selected, 1);
 
         let chips = popup_chip_rects();
@@ -653,11 +737,21 @@ mod tests {
             Some(PopupHit::FilterChip(FilterChip::Images))
         );
         assert_eq!(
-            state.hit_test(POPUP_COMPACT_WIDTH, POPUP_HEIGHT, POPUP_COMPACT_WIDTH - 24.0, POPUP_HEIGHT - 10.0),
+            state.hit_test(
+                POPUP_COMPACT_WIDTH,
+                POPUP_HEIGHT,
+                POPUP_COMPACT_WIDTH - 20.0,
+                POPUP_HEIGHT - 10.0
+            ),
             Some(PopupHit::StorageLink)
         );
         assert_eq!(
-            state.hit_test(POPUP_COMPACT_WIDTH, POPUP_HEIGHT, POPUP_COMPACT_WIDTH - 100.0, POPUP_HEIGHT - 10.0),
+            state.hit_test(
+                POPUP_COMPACT_WIDTH,
+                POPUP_HEIGHT,
+                POPUP_COMPACT_WIDTH - 90.0,
+                POPUP_HEIGHT - 10.0
+            ),
             Some(PopupHit::PreviewToggle)
         );
 

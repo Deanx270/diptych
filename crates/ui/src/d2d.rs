@@ -41,6 +41,7 @@ pub enum TextAlign {
 pub enum TextStyle {
     Meta,
     Body,
+    BodyWrap,
     BodyStrong,
     Input,
     Title,
@@ -52,6 +53,7 @@ pub struct D2dResources {
     pub dwrite: IDWriteFactory,
     pub fmt_meta: IDWriteTextFormat,
     pub fmt_body: IDWriteTextFormat,
+    pub fmt_body_wrap: IDWriteTextFormat,
     pub fmt_body_strong: IDWriteTextFormat,
     pub fmt_input: IDWriteTextFormat,
     pub fmt_title: IDWriteTextFormat,
@@ -106,6 +108,7 @@ impl D2dResources {
             factory,
             fmt_meta: make_fmt(ui_font, DWRITE_FONT_WEIGHT_NORMAL, font_sizes::META, false)?,
             fmt_body: make_fmt(ui_font, DWRITE_FONT_WEIGHT_NORMAL, font_sizes::BODY, false)?,
+            fmt_body_wrap: make_fmt(ui_font, DWRITE_FONT_WEIGHT_NORMAL, font_sizes::BODY, true)?,
             fmt_body_strong: make_fmt(
                 ui_font,
                 DWRITE_FONT_WEIGHT_MEDIUM,
@@ -151,6 +154,7 @@ impl D2dResources {
         match style {
             TextStyle::Meta => &self.fmt_meta,
             TextStyle::Body => &self.fmt_body,
+            TextStyle::BodyWrap => &self.fmt_body_wrap,
             TextStyle::BodyStrong => &self.fmt_body_strong,
             TextStyle::Input => &self.fmt_input,
             TextStyle::Title => &self.fmt_title,
