@@ -7,8 +7,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 
 use crate::d2d::{
-    D2dResources, TextAlign, TextStyle, colorf, create_bitmap_from_png, d2d_rect, draw_line,
-    draw_text, fill_rect, fill_round, measure_text_width, pop_clip, push_clip, stroke_round,
+    D2dResources, TextAlign, TextStyle, colorf, d2d_rect, draw_line, draw_text, fill_rect,
+    fill_round, measure_text_width, pop_clip, push_clip, stroke_round, with_frame_brush,
 };
 use crate::diff::DiffKind;
 use crate::state::{
@@ -29,12 +29,30 @@ use crate::state::{
 };
 use crate::theme::{ThemeMode, ThemePalette, radii, spacing};
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_popup(
     target: &ID2D1HwndRenderTarget,
     res: &D2dResources,
     palette: &ThemePalette,
     state: &PopupState,
     thumbs: &HashMap<ClipId, ID2D1Bitmap>,
+    preview_bmp: Option<&ID2D1Bitmap>,
+    width: f32,
+    height: f32,
+) {
+    with_frame_brush(target, || {
+        render_popup_inner(target, res, palette, state, thumbs, preview_bmp, width, height);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_popup_inner(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &PopupState,
+    thumbs: &HashMap<ClipId, ID2D1Bitmap>,
+    preview_bmp: Option<&ID2D1Bitmap>,
     width: f32,
     height: f32,
 ) {
@@ -313,7 +331,16 @@ pub fn render_popup(
             list_rect.bottom,
             palette.border_subtle,
         );
-        render_preview_pane(target, res, palette, state, preview_rect, width, height);
+        render_preview_pane(
+            target,
+            res,
+            palette,
+            state,
+            preview_bmp,
+            preview_rect,
+            width,
+            height,
+        );
     }
 
     let show_slots = state.should_show_slots();
@@ -674,11 +701,13 @@ pub fn render_popup(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_preview_pane(
     target: &ID2D1HwndRenderTarget,
     res: &D2dResources,
     palette: &ThemePalette,
     state: &PopupState,
+    preview_bmp: Option<&ID2D1Bitmap>,
     rect: RectF,
     width: f32,
     height: f32,
@@ -783,7 +812,6 @@ fn render_preview_pane(
         PreviewContent::ImageMeta {
             width: img_w,
             height: img_h,
-            png_bytes,
         } => {
             let img_box = RectF::new(
                 content_rect.left,
@@ -794,12 +822,12 @@ fn render_preview_pane(
             fill_round(target, img_box, radii::WELL, palette.bg_sunken);
             stroke_round(target, img_box, radii::WELL, 1.0, palette.border_subtle);
 
-            if let Some(bitmap) = create_bitmap_from_png(target, png_bytes) {
+            if let Some(bitmap) = preview_bmp {
                 let dest = fit_bitmap_rect(*img_w, *img_h, img_box, spacing::SM);
-                // SAFETY: Valid bitmap created against this render target.
+                // SAFETY: Valid cached bitmap created against this render target.
                 unsafe {
                     target.DrawBitmap(
-                        &bitmap,
+                        bitmap,
                         Some(&d2d_rect(dest)),
                         1.0,
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -884,6 +912,20 @@ fn render_preview_pane(
 }
 
 pub fn render_storage(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &StorageState,
+    thumbs: &HashMap<ClipId, ID2D1Bitmap>,
+    width: f32,
+    height: f32,
+) {
+    with_frame_brush(target, || {
+        render_storage_inner(target, res, palette, state, thumbs, width, height);
+    });
+}
+
+fn render_storage_inner(
     target: &ID2D1HwndRenderTarget,
     res: &D2dResources,
     palette: &ThemePalette,
@@ -1370,6 +1412,19 @@ pub fn render_settings(
     width: f32,
     height: f32,
 ) {
+    with_frame_brush(target, || {
+        render_settings_inner(target, res, palette, state, width, height);
+    });
+}
+
+fn render_settings_inner(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &SettingsState,
+    width: f32,
+    height: f32,
+) {
     let clear = colorf(palette.bg_surface);
     // SAFETY: Caller invokes `render_settings` on a live render target before presenting.
     unsafe {
@@ -1748,6 +1803,19 @@ pub fn render_properties(
     width: f32,
     height: f32,
 ) {
+    with_frame_brush(target, || {
+        render_properties_inner(target, res, palette, state, width, height);
+    });
+}
+
+fn render_properties_inner(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &PropertiesState,
+    width: f32,
+    height: f32,
+) {
     let clear = colorf(palette.bg_surface);
     // SAFETY: Caller invokes `render_properties` on a live render target before presenting.
     unsafe {
@@ -1983,6 +2051,19 @@ pub fn render_properties(
 }
 
 pub fn render_compare(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &CompareState,
+    width: f32,
+    height: f32,
+) {
+    with_frame_brush(target, || {
+        render_compare_inner(target, res, palette, state, width, height);
+    });
+}
+
+fn render_compare_inner(
     target: &ID2D1HwndRenderTarget,
     res: &D2dResources,
     palette: &ThemePalette,

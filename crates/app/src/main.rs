@@ -22,7 +22,7 @@ use diptych_platform_win32::{
     read_clipboard_clip, register_global_hotkey, register_taskbar_created_msg,
     remove_clipboard_listener, resolve_write_format_id, restore_foreground, send_ctrl_v,
     send_key_combo, set_autostart, set_window_opacity, start_ole_drag, to_wide_null,
-    unregister_global_hotkey, write_clipboard_formats,
+    trim_working_set, unregister_global_hotkey, write_clipboard_formats,
 };
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
@@ -226,6 +226,7 @@ struct AppState {
     compare_rt: Option<ID2D1HwndRenderTarget>,
     popup_thumbs: HashMap<ClipId, ID2D1Bitmap>,
     storage_thumbs: HashMap<ClipId, ID2D1Bitmap>,
+    preview_bmp: Option<ID2D1Bitmap>,
     thumb_inflight: HashSet<ClipId>,
     summaries: HashMap<ClipId, ClipSummary>,
     index: SearchIndex,
@@ -504,6 +505,7 @@ fn main() {
             compare_rt,
             popup_thumbs: HashMap::new(),
             storage_thumbs: HashMap::new(),
+            preview_bmp: None,
             thumb_inflight: HashSet::new(),
             summaries: HashMap::new(),
             index: SearchIndex::new(),
@@ -824,6 +826,7 @@ fn toggle_preview_pane(state: &mut AppState) {
         request_selected_preview(state);
     } else {
         state.popup.clear_preview_data();
+        state.preview_bmp = None;
         state.worker.send(WorkerJob::TrimMemory);
     }
     invalidate(state.popup_hwnd);
@@ -838,6 +841,7 @@ fn request_selected_preview(state: &mut AppState) {
         return;
     }
     state.popup.clear_preview_data();
+    state.preview_bmp = None;
     state.popup.preview_clip_id = next_id;
     if let Some(id) = next_id {
         state.worker.send(WorkerJob::LoadPreview(id));
@@ -1107,6 +1111,7 @@ fn hide_popup(state: &mut AppState) {
     state.popup.wheel_accum = 0;
     state.popup.scrollbar_dragging = false;
     state.popup.clear_preview_data();
+    state.preview_bmp = None;
     let (w, h) = client_size(state.popup_hwnd);
     let keep: HashSet<ClipId> = state.popup.visible_thumb_ids(w, h).into_iter().collect();
     state.popup_thumbs.retain(|id, _| keep.contains(id));
@@ -1115,6 +1120,13 @@ fn hide_popup(state: &mut AppState) {
     sync_caret_timer(state);
     unsafe {
         ShowWindow(state.popup_hwnd.as_raw(), SW_HIDE);
+        if IsWindowVisible(state.storage_hwnd.as_raw()) == 0
+            && IsWindowVisible(state.settings_hwnd.as_raw()) == 0
+            && IsWindowVisible(state.props_hwnd.as_raw()) == 0
+            && IsWindowVisible(state.compare_hwnd.as_raw()) == 0
+        {
+            trim_working_set();
+        }
     }
 }
 
@@ -1676,9 +1688,13 @@ fn handle_worker_events(state: &mut AppState) {
                 state.popup.preview_text_raw = text;
                 state.popup.preview_html = html;
                 state.popup.preview_rtf = rtf;
-                state.popup.preview_png = png_bytes
-                    .zip(png_dims)
-                    .map(|(png, (w, h))| (w, h, png));
+                state.preview_bmp = png_bytes.as_deref().and_then(|png| {
+                    state
+                        .popup_rt
+                        .as_ref()
+                        .and_then(|rt| create_bitmap_from_png(rt, png))
+                });
+                state.popup.preview_img_dims = state.preview_bmp.as_ref().and(png_dims);
                 state.popup.apply_preview_mode();
                 invalidate(state.popup_hwnd);
             }
@@ -1944,6 +1960,7 @@ fn handle_worker_events(state: &mut AppState) {
             WorkerEvent::DatabaseRestored(msg) => {
                 state.popup_thumbs.clear();
                 state.storage_thumbs.clear();
+                state.preview_bmp = None;
                 state.thumb_inflight.clear();
                 state.popup.clear_multi_select();
                 state.popup.status_hint = Some(msg.clone());
@@ -3014,6 +3031,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         palette,
                         &state.popup,
                         &state.popup_thumbs,
+                        state.preview_bmp.as_ref(),
                         w,
                         h,
                     );
@@ -4235,7 +4253,18 @@ unsafe extern "system" fn storage_wnd_proc(
                 state.worker.send(WorkerJob::TrimMemory);
                 sync_caret_timer(state);
             });
-            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+                with_app(|state| {
+                    if IsWindowVisible(state.popup_hwnd.as_raw()) == 0
+                        && IsWindowVisible(state.settings_hwnd.as_raw()) == 0
+                        && IsWindowVisible(state.props_hwnd.as_raw()) == 0
+                        && IsWindowVisible(state.compare_hwnd.as_raw()) == 0
+                    {
+                        trim_working_set();
+                    }
+                });
+            }
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

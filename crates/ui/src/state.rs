@@ -250,7 +250,6 @@ pub enum PreviewContent {
     ImageMeta {
         width: u32,
         height: u32,
-        png_bytes: Vec<u8>,
     },
     Note(String),
 }
@@ -323,7 +322,7 @@ pub struct PopupState {
     pub preview_text_raw: Option<String>,
     pub preview_html: Option<String>,
     pub preview_rtf: Option<String>,
-    pub preview_png: Option<(u32, u32, Vec<u8>)>,
+    pub preview_img_dims: Option<(u32, u32)>,
     pub preview_formats: Vec<String>,
     pub show_pasted_indicator: bool,
     pub status_hint: Option<String>,
@@ -771,18 +770,17 @@ impl PopupState {
         self.preview_text_raw = None;
         self.preview_html = None;
         self.preview_rtf = None;
-        self.preview_png = None;
+        self.preview_img_dims = None;
         self.preview_formats.clear();
     }
 
     pub fn apply_preview_mode(&mut self) {
         self.preview = match self.preview_mode {
             PreviewMode::Auto => {
-                if let Some((w, h, png)) = &self.preview_png {
+                if let Some((w, h)) = self.preview_img_dims {
                     PreviewContent::ImageMeta {
-                        width: *w,
-                        height: *h,
-                        png_bytes: png.clone(),
+                        width: w,
+                        height: h,
                     }
                 } else if let Some(txt) = &self.preview_text_raw {
                     PreviewContent::Text(txt.clone())
@@ -811,11 +809,10 @@ impl PopupState {
                 Some(rtf) => PreviewContent::Text(rtf.clone()),
                 None => PreviewContent::Note("No RTF format stored for this clip.".to_string()),
             },
-            PreviewMode::Image => match &self.preview_png {
-                Some((w, h, png)) => PreviewContent::ImageMeta {
-                    width: *w,
-                    height: *h,
-                    png_bytes: png.clone(),
+            PreviewMode::Image => match self.preview_img_dims {
+                Some((w, h)) => PreviewContent::ImageMeta {
+                    width: w,
+                    height: h,
                 },
                 None => PreviewContent::Note("No image format stored for this clip.".to_string()),
             },

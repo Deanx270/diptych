@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::io::Cursor;
 
 use png::{ColorType, Decoder, Transformations};
@@ -226,16 +227,56 @@ pub fn rounded(r: RectF, radius: f32) -> D2D1_ROUNDED_RECT {
     }
 }
 
+thread_local! {
+    static ACTIVE_BRUSH: Cell<*const ID2D1SolidColorBrush> = const { Cell::new(core::ptr::null()) };
+}
+
+struct FrameBrushGuard;
+
+impl Drop for FrameBrushGuard {
+    fn drop(&mut self) {
+        ACTIVE_BRUSH.with(|c| c.set(core::ptr::null()));
+    }
+}
+
+/// Reuses a single solid-color brush across all drawing primitives within `f`.
+pub fn with_frame_brush<R>(target: &ID2D1HwndRenderTarget, f: impl FnOnce() -> R) -> R {
+    let brush = solid_brush(target, ColorRgba::rgb(0, 0, 0)).ok();
+    let _guard = FrameBrushGuard;
+    if let Some(ref b) = brush {
+        ACTIVE_BRUSH.with(|c| c.set(core::ptr::from_ref(b)));
+    }
+    f()
+}
+
+fn with_solid_brush(
+    target: &ID2D1HwndRenderTarget,
+    color: ColorRgba,
+    draw: impl FnOnce(&ID2D1SolidColorBrush),
+) {
+    let cached = ACTIVE_BRUSH.with(Cell::get);
+    if !cached.is_null() {
+        // SAFETY: `with_frame_brush` keeps the stack-owned brush alive for the full call and clears TLS on Drop.
+        let brush = unsafe { &*cached };
+        unsafe { brush.SetColor(&colorf(color)) };
+        draw(brush);
+        return;
+    }
+    if let Ok(brush) = solid_brush(target, color) {
+        draw(&brush);
+    }
+}
+
 pub fn solid_brush(target: &ID2D1HwndRenderTarget, color: ColorRgba) -> WinResult<ID2D1SolidColorBrush> {
     // SAFETY: `target` is a valid render target created by `D2dResources`.
     unsafe { target.CreateSolidColorBrush(&colorf(color), None) }
 }
 
 pub fn fill_rect(target: &ID2D1HwndRenderTarget, r: RectF, color: ColorRgba) {
-    if let Ok(brush) = solid_brush(target, color) {
+    with_solid_brush(target, color, |brush| {
         // SAFETY: Valid target and initialized rectangle/brush.
-        unsafe { target.FillRectangle(&d2d_rect(r), &brush) };
-    }
+        unsafe { target.FillRectangle(&d2d_rect(r), brush) };
+    });
 }
 
 pub fn push_clip(target: &ID2D1HwndRenderTarget, r: RectF) {
@@ -253,9 +294,9 @@ pub fn pop_clip(target: &ID2D1HwndRenderTarget) {
 }
 
 pub fn fill_round(target: &ID2D1HwndRenderTarget, r: RectF, radius: f32, color: ColorRgba) {
-    if let Ok(brush) = solid_brush(target, color) {
-        unsafe { target.FillRoundedRectangle(&rounded(r, radius), &brush) };
-    }
+    with_solid_brush(target, color, |brush| {
+        unsafe { target.FillRoundedRectangle(&rounded(r, radius), brush) };
+    });
 }
 
 pub fn stroke_round(
@@ -265,9 +306,9 @@ pub fn stroke_round(
     width: f32,
     color: ColorRgba,
 ) {
-    if let Ok(brush) = solid_brush(target, color) {
-        unsafe { target.DrawRoundedRectangle(&rounded(r, radius), &brush, width, None) };
-    }
+    with_solid_brush(target, color, |brush| {
+        unsafe { target.DrawRoundedRectangle(&rounded(r, radius), brush, width, None) };
+    });
 }
 
 pub fn draw_line(
@@ -298,9 +339,6 @@ pub fn draw_text(
     if text.is_empty() {
         return;
     }
-    let Ok(brush) = solid_brush(target, color) else {
-        return;
-    };
     let fmt = res.format(style);
     let dw_align = match align {
         TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -308,18 +346,20 @@ pub fn draw_text(
         TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
     };
     let wide: Vec<u16> = text.encode_utf16().collect();
-    // SAFETY: Valid DirectWrite format, brush, and UTF-16 slice bounded for the call.
-    unsafe {
-        let _ = fmt.SetTextAlignment(dw_align);
-        target.DrawText(
-            &wide,
-            fmt,
-            &d2d_rect(rect),
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-    }
+    with_solid_brush(target, color, |brush| {
+        // SAFETY: Valid DirectWrite format, brush, and UTF-16 slice bounded for the call.
+        unsafe {
+            let _ = fmt.SetTextAlignment(dw_align);
+            target.DrawText(
+                &wide,
+                fmt,
+                &d2d_rect(rect),
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    });
 }
 
 /// Measures single-line advance width (including trailing spaces) for caret placement.
