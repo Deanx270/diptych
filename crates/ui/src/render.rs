@@ -1,20 +1,22 @@
-use diptych_core::format_bytes;
+use std::collections::HashMap;
+
+use diptych_core::{ClipId, format_bytes};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, ID2D1HwndRenderTarget,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, ID2D1Bitmap, ID2D1HwndRenderTarget,
 };
 
 use crate::d2d::{
-    D2dResources, TextAlign, TextStyle, colorf, create_bitmap_from_png, draw_line, draw_text,
-    fill_rect, fill_round, stroke_round,
+    D2dResources, TextAlign, TextStyle, colorf, create_bitmap_from_png, d2d_rect, draw_line,
+    draw_text, fill_rect, fill_round, stroke_round,
 };
 use crate::state::{
     FilterChip, POPUP_FOOTER_HEIGHT, POPUP_HEADER_HEIGHT, POPUP_ROW_HEIGHT, PopupState,
     PreviewContent, RectF, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT, STORAGE_FOOTER_HEIGHT,
     STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, StorageChip, StorageState, popup_chip_rects,
-    popup_list_rect, popup_paste_button_rect, popup_preview_rect, popup_storage_link_rect,
-    storage_chip_rects, storage_delete_button_rect, storage_select_visible_rect,
-    storage_undo_button_rect,
+    popup_list_rect, popup_paste_button_rect, popup_preview_rect, popup_preview_toggle_rect,
+    popup_storage_link_rect, quick_slot_label, storage_chip_rects, storage_delete_button_rect,
+    storage_select_visible_rect, storage_undo_button_rect,
 };
 use crate::theme::{ThemePalette, radii, spacing};
 
@@ -23,6 +25,7 @@ pub fn render_popup(
     res: &D2dResources,
     palette: &ThemePalette,
     state: &PopupState,
+    thumbs: &HashMap<ClipId, ID2D1Bitmap>,
     width: f32,
     height: f32,
 ) {
@@ -44,14 +47,23 @@ pub fn render_popup(
         palette.border_subtle,
     );
 
-    draw_brand_mark(target, RectF::new(spacing::MD, 12.0, spacing::MD + 28.0, 40.0), palette);
+    draw_brand_mark(
+        target,
+        RectF::new(spacing::MD, 12.0, spacing::MD + 28.0, 40.0),
+        palette,
+    );
 
     let search_rect = RectF::new(spacing::MD + 36.0, 10.0, width - spacing::MD, 42.0);
     fill_round(target, search_rect, radii::WELL, palette.bg_sunken);
     stroke_round(target, search_rect, radii::WELL, 1.5, palette.accent_ring);
 
+    let placeholder = if state.preview_open {
+        "Search clips, apps, img: / vid: / /f..."
+    } else {
+        "Search clips, img:, vid:, /f..."
+    };
     let (search_text, search_color) = if state.query.is_empty() {
-        ("Search clips, apps, img: / vid: / /f...", palette.text_muted)
+        (placeholder, palette.text_muted)
     } else {
         (state.query.as_str(), palette.text_primary)
     };
@@ -59,7 +71,12 @@ pub fn render_popup(
         target,
         res,
         search_text,
-        RectF::new(search_rect.left + 10.0, search_rect.top, search_rect.right - 68.0, search_rect.bottom),
+        RectF::new(
+            search_rect.left + 10.0,
+            search_rect.top,
+            search_rect.right - 64.0,
+            search_rect.bottom,
+        ),
         TextStyle::Input,
         TextAlign::Leading,
         search_color,
@@ -68,28 +85,44 @@ pub fn render_popup(
         target,
         res,
         if state.always_on_top { "PINNED" } else { "Ctrl+`" },
-        RectF::new(search_rect.right - 64.0, search_rect.top, search_rect.right - 10.0, search_rect.bottom),
+        RectF::new(
+            search_rect.right - 62.0,
+            search_rect.top,
+            search_rect.right - 10.0,
+            search_rect.bottom,
+        ),
         TextStyle::Meta,
         TextAlign::Trailing,
         palette.accent_text,
     );
 
     for (chip, rect) in popup_chip_rects() {
-        draw_chip(target, res, rect, FilterChip::label(chip), state.chip == chip, palette);
+        draw_chip(
+            target,
+            res,
+            rect,
+            FilterChip::label(chip),
+            state.chip == chip,
+            palette,
+        );
     }
 
-    let list_rect = popup_list_rect(width, height);
-    let preview_rect = popup_preview_rect(width, height);
+    let list_rect = popup_list_rect(width, height, state.preview_open);
     fill_rect(target, list_rect, palette.bg_surface);
-    fill_rect(target, preview_rect, palette.bg_elevated);
-    draw_line(
-        target,
-        list_rect.right,
-        list_rect.top,
-        list_rect.right,
-        list_rect.bottom,
-        palette.border_subtle,
-    );
+
+    if state.preview_open {
+        let preview_rect = popup_preview_rect(width, height, true);
+        fill_rect(target, preview_rect, palette.bg_elevated);
+        draw_line(
+            target,
+            list_rect.right,
+            list_rect.top,
+            list_rect.right,
+            list_rect.bottom,
+            palette.border_subtle,
+        );
+        render_preview_pane(target, res, palette, state, preview_rect, width, height);
+    }
 
     if state.rows.is_empty() {
         draw_text(
@@ -121,7 +154,12 @@ pub fn render_popup(
                 fill_rect(target, row_rect, palette.accent_tint);
                 stroke_round(
                     target,
-                    RectF::new(row_rect.left + 2.0, row_rect.top + 1.0, row_rect.right - 2.0, row_rect.bottom - 1.0),
+                    RectF::new(
+                        row_rect.left + 2.0,
+                        row_rect.top + 1.0,
+                        row_rect.right - 2.0,
+                        row_rect.bottom - 1.0,
+                    ),
                     radii::ROW,
                     1.5,
                     palette.accent_ring,
@@ -138,27 +176,47 @@ pub fn render_popup(
                 );
             }
 
-            let badge_rect = RectF::new(
-                row_rect.left + spacing::MD,
-                row_rect.top + 11.0,
-                row_rect.left + spacing::MD + 38.0,
-                row_rect.top + 43.0,
+            let slot_rect = RectF::new(
+                row_rect.left + 4.0,
+                row_rect.top,
+                row_rect.left + 20.0,
+                row_rect.bottom,
             );
-            fill_round(target, badge_rect, radii::THUMB, palette.bg_sunken);
-            stroke_round(target, badge_rect, radii::THUMB, 1.0, palette.border_subtle);
-            draw_text(
+            if let Some(slot) = quick_slot_label(idx) {
+                draw_text(
+                    target,
+                    res,
+                    slot,
+                    slot_rect,
+                    TextStyle::Meta,
+                    TextAlign::Center,
+                    if selected {
+                        palette.accent_text
+                    } else {
+                        palette.text_muted
+                    },
+                );
+            }
+
+            let thumb_rect = RectF::new(
+                row_rect.left + 22.0,
+                row_rect.top + 7.0,
+                row_rect.left + 62.0,
+                row_rect.top + 47.0,
+            );
+            draw_thumb_or_badge(
                 target,
                 res,
+                thumb_rect,
+                thumbs.get(&row.id),
                 row.kind.badge(),
-                badge_rect,
-                TextStyle::Meta,
-                TextAlign::Center,
-                if selected { palette.accent_tint_text } else { palette.text_secondary },
+                selected,
+                palette,
             );
 
-            let text_left = badge_rect.right + spacing::SM + 2.0;
+            let text_left = thumb_rect.right + spacing::SM + 2.0;
             let size_right = row_rect.right - spacing::MD;
-            let title_right = size_right - 72.0;
+            let title_right = size_right - 68.0;
             draw_text(
                 target,
                 res,
@@ -180,7 +238,11 @@ pub fn render_popup(
                 RectF::new(text_left, row_rect.top + 28.0, title_right, row_rect.top + 47.0),
                 TextStyle::Meta,
                 TextAlign::Leading,
-                if selected { palette.accent_tint_text } else { palette.text_muted },
+                if selected {
+                    palette.accent_tint_text
+                } else {
+                    palette.text_muted
+                },
             );
             draw_text(
                 target,
@@ -194,23 +256,40 @@ pub fn render_popup(
         }
     }
 
-    render_preview_pane(target, res, palette, state, preview_rect, width, height);
-
     let footer_top = height - POPUP_FOOTER_HEIGHT;
-    fill_rect(target, RectF::new(0.0, footer_top, width, height), palette.bg_elevated);
+    fill_rect(
+        target,
+        RectF::new(0.0, footer_top, width, height),
+        palette.bg_elevated,
+    );
     draw_line(target, 0.0, footer_top, width, footer_top, palette.border_subtle);
-    let hint = state
-        .status_hint
-        .as_deref()
-        .unwrap_or("Enter Paste · Shift+Enter Plain · Ctrl+Space Pin · Esc Close");
+    let default_hint = if state.preview_open {
+        "Enter Paste · Shift+Enter Plain · Ctrl+1–0 Quick · Esc Close"
+    } else {
+        "Enter Paste · Ctrl+1–0 Quick · Esc Close"
+    };
+    let hint = state.status_hint.as_deref().unwrap_or(default_hint);
     draw_text(
         target,
         res,
         hint,
-        RectF::new(spacing::MD, footer_top, width - 96.0, height),
+        RectF::new(spacing::MD, footer_top, width - 158.0, height),
         TextStyle::Meta,
         TextAlign::Leading,
         palette.text_muted,
+    );
+    draw_text(
+        target,
+        res,
+        if state.preview_open {
+            "F3 Hide"
+        } else {
+            "F3 Preview"
+        },
+        popup_preview_toggle_rect(width, height),
+        TextStyle::Meta,
+        TextAlign::Trailing,
+        palette.text_secondary,
     );
     draw_text(
         target,
@@ -311,7 +390,7 @@ fn render_preview_pane(
                 unsafe {
                     target.DrawBitmap(
                         &bitmap,
-                        Some(&crate::d2d::d2d_rect(dest)),
+                        Some(&d2d_rect(dest)),
                         1.0,
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         None,
@@ -322,7 +401,12 @@ fn render_preview_pane(
                 target,
                 res,
                 &format!("{img_w} × {img_h} px · lossless"),
-                RectF::new(content_rect.left, img_box.bottom + 6.0, content_rect.right, img_box.bottom + 24.0),
+                RectF::new(
+                    content_rect.left,
+                    img_box.bottom + 6.0,
+                    content_rect.right,
+                    img_box.bottom + 24.0,
+                ),
                 TextStyle::Meta,
                 TextAlign::Leading,
                 palette.text_secondary,
@@ -340,7 +424,12 @@ fn render_preview_pane(
             target,
             res,
             &info,
-            RectF::new(content_rect.left, content_rect.bottom - 24.0, content_rect.right, content_rect.bottom),
+            RectF::new(
+                content_rect.left,
+                content_rect.bottom - 24.0,
+                content_rect.right,
+                content_rect.bottom,
+            ),
             TextStyle::Meta,
             TextAlign::Leading,
             palette.text_muted,
@@ -365,6 +454,7 @@ pub fn render_storage(
     res: &D2dResources,
     palette: &ThemePalette,
     state: &StorageState,
+    thumbs: &HashMap<ClipId, ID2D1Bitmap>,
     width: f32,
     height: f32,
 ) {
@@ -375,11 +465,23 @@ pub fn render_storage(
         target.Clear(Some(&clear));
     }
 
-    fill_rect(target, RectF::new(0.0, 0.0, width, STORAGE_SUMMARY_HEIGHT), palette.bg_elevated);
+    fill_rect(
+        target,
+        RectF::new(0.0, 0.0, width, STORAGE_SUMMARY_HEIGHT),
+        palette.bg_elevated,
+    );
     let card_w = ((width - spacing::MD * 4.0) / 3.0).max(120.0);
     let cards = [
-        ("SQLite Metadata + Thumbs", format_bytes(state.sqlite_bytes), palette.success),
-        ("External Media Blobs", format_bytes(state.external_blob_bytes), palette.text_primary),
+        (
+            "SQLite Metadata + Thumbs",
+            format_bytes(state.sqlite_bytes),
+            palette.success,
+        ),
+        (
+            "External Media Blobs",
+            format_bytes(state.external_blob_bytes),
+            palette.text_primary,
+        ),
         ("Stored Clips", state.total_clips.to_string(), palette.text_primary),
     ];
     for (i, (label, value, color)) in cards.into_iter().enumerate() {
@@ -422,13 +524,25 @@ pub fn render_storage(
         palette.border_subtle,
     );
     for (chip, rect) in storage_chip_rects() {
-        draw_chip(target, res, rect, StorageChip::label(chip), state.chip == chip, palette);
+        draw_chip(
+            target,
+            res,
+            rect,
+            StorageChip::label(chip),
+            state.chip == chip,
+            palette,
+        );
     }
     draw_text(
         target,
         res,
         "Largest first · One row per clip",
-        RectF::new(width - 230.0, filter_top, width - spacing::MD, filter_top + STORAGE_FILTER_HEIGHT),
+        RectF::new(
+            width - 230.0,
+            filter_top,
+            width - spacing::MD,
+            filter_top + STORAGE_FILTER_HEIGHT,
+        ),
         TextStyle::Meta,
         TextAlign::Trailing,
         palette.text_muted,
@@ -479,7 +593,23 @@ pub fn render_storage(
                 stroke_round(target, check_rect, 4.0, 1.5, palette.border_strong);
             }
 
-            let text_left = check_rect.right + spacing::MD;
+            let thumb_rect = RectF::new(
+                check_rect.right + spacing::SM + 2.0,
+                row_rect.top + 10.0,
+                check_rect.right + spacing::SM + 40.0,
+                row_rect.top + 48.0,
+            );
+            draw_thumb_or_badge(
+                target,
+                res,
+                thumb_rect,
+                thumbs.get(&row.id),
+                row.kind.badge(),
+                checked,
+                palette,
+            );
+
+            let text_left = thumb_rect.right + spacing::MD;
             draw_text(
                 target,
                 res,
@@ -502,7 +632,11 @@ pub fn render_storage(
                 RectF::new(text_left, row_rect.top + 30.0, inspect_rect.left - 8.0, row_rect.top + 50.0),
                 TextStyle::Meta,
                 TextAlign::Leading,
-                if checked { palette.accent_tint_text } else { palette.text_muted },
+                if checked {
+                    palette.accent_tint_text
+                } else {
+                    palette.text_muted
+                },
             );
 
             draw_text(
@@ -553,7 +687,12 @@ pub fn render_storage(
                     target,
                     res,
                     &state.expanded_detail,
-                    RectF::new(detail_rect.left + spacing::SM, detail_rect.top, detail_rect.right - spacing::SM, detail_rect.bottom),
+                    RectF::new(
+                        detail_rect.left + spacing::SM,
+                        detail_rect.top,
+                        detail_rect.right - spacing::SM,
+                        detail_rect.bottom,
+                    ),
                     TextStyle::Meta,
                     TextAlign::Leading,
                     palette.text_secondary,
@@ -564,7 +703,11 @@ pub fn render_storage(
 
     if state.undo_count > 0 {
         let bar_top = list_bottom - 36.0;
-        fill_rect(target, RectF::new(0.0, bar_top, width, list_bottom), palette.warning_tint);
+        fill_rect(
+            target,
+            RectF::new(0.0, bar_top, width, list_bottom),
+            palette.warning_tint,
+        );
         draw_line(target, 0.0, bar_top, width, bar_top, palette.border_subtle);
         draw_text(
             target,
@@ -593,7 +736,11 @@ pub fn render_storage(
         );
     }
 
-    fill_rect(target, RectF::new(0.0, list_bottom, width, height), palette.bg_elevated);
+    fill_rect(
+        target,
+        RectF::new(0.0, list_bottom, width, height),
+        palette.bg_elevated,
+    );
     draw_line(target, 0.0, list_bottom, width, list_bottom, palette.border_subtle);
     let footer_msg = state
         .status_message
@@ -637,7 +784,11 @@ pub fn render_storage(
     draw_text(
         target,
         res,
-        if state.busy { "Deleting..." } else { "Delete Selected" },
+        if state.busy {
+            "Deleting..."
+        } else {
+            "Delete Selected"
+        },
         del_btn,
         TextStyle::BodyStrong,
         TextAlign::Center,
@@ -650,6 +801,48 @@ pub fn render_storage(
 
     unsafe {
         let _ = target.EndDraw(None, None);
+    }
+}
+
+fn draw_thumb_or_badge(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    rect: RectF,
+    bitmap: Option<&ID2D1Bitmap>,
+    badge: &str,
+    accent: bool,
+    palette: &ThemePalette,
+) {
+    fill_round(target, rect, radii::THUMB, palette.bg_sunken);
+    if let Some(bmp) = bitmap {
+        // SAFETY: Valid bitmap created against this render target; GetSize is read-only.
+        let size = unsafe { bmp.GetSize() };
+        let dest = fit_bitmap_rect(size.width.max(1.0) as u32, size.height.max(1.0) as u32, rect, 2.0);
+        unsafe {
+            target.DrawBitmap(
+                bmp,
+                Some(&d2d_rect(dest)),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        stroke_round(target, rect, radii::THUMB, 1.0, palette.border_subtle);
+    } else {
+        stroke_round(target, rect, radii::THUMB, 1.0, palette.border_subtle);
+        draw_text(
+            target,
+            res,
+            badge,
+            rect,
+            TextStyle::Meta,
+            TextAlign::Center,
+            if accent {
+                palette.accent_tint_text
+            } else {
+                palette.text_secondary
+            },
+        );
     }
 }
 
@@ -687,8 +880,18 @@ fn draw_chip(
 fn draw_brand_mark(target: &ID2D1HwndRenderTarget, rect: RectF, palette: &ThemePalette) {
     fill_round(target, rect, radii::THUMB, palette.brand_deep);
     let pad = 5.0;
-    let back = RectF::new(rect.left + pad + 5.0, rect.top + pad, rect.right - pad, rect.bottom - pad - 5.0);
-    let front = RectF::new(rect.left + pad, rect.top + pad + 5.0, rect.right - pad - 5.0, rect.bottom - pad);
+    let back = RectF::new(
+        rect.left + pad + 5.0,
+        rect.top + pad,
+        rect.right - pad,
+        rect.bottom - pad - 5.0,
+    );
+    let front = RectF::new(
+        rect.left + pad,
+        rect.top + pad + 5.0,
+        rect.right - pad - 5.0,
+        rect.bottom - pad,
+    );
     stroke_round(target, back, 2.5, 2.2, ThemePalette::DARK.bg_surface);
     stroke_round(target, front, 2.5, 2.2, palette.on_accent);
 }
