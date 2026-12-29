@@ -22,8 +22,26 @@ missing_debug_implementations = "warn"
 all = "warn"
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.release.package.diptych-core]
+opt-level = 3
+
+[profile.release.package.diptych-capture]
+opt-level = 3
+
+[profile.release.package.blake3]
+opt-level = 3
+
+[profile.release.package.frizbee]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.zstd-sys]
+opt-level = 3

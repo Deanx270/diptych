@@ -6,7 +6,7 @@
 
 Fast, lossless, local-only clipboard manager for Windows 10/11 (x64). Native Win32 + Direct2D UI written in Rust.
 
-**MIT License** · Zero telemetry · ~6 MB binary · Original media quality (text, HTML, RTF, images, videos, files)
+**MIT License** · Zero telemetry · ~5 MB binary · Original media quality (text, HTML, RTF, images, videos, files)
 
 ## Quick Start
 
