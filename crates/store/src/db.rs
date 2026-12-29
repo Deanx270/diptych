@@ -798,6 +798,10 @@ impl ClipStore {
         Ok(())
     }
 
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
     /// Creates a live, WAL-safe snapshot of the SQLite database using `VACUUM INTO`.
     pub fn backup_database(&self, backup_dir: &Path, unix_secs: i64) -> Result<PathBuf, StoreError> {
         fs::create_dir_all(backup_dir)?;

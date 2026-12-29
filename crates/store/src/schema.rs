@@ -10,7 +10,7 @@ pub fn configure_connection(conn: &Connection, enable_mmap: bool) -> Result<(), 
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA cache_size = -16000;
+         PRAGMA cache_size = -4000;
          PRAGMA temp_store = MEMORY;
          PRAGMA auto_vacuum = INCREMENTAL;
          PRAGMA busy_timeout = 2000;
@@ -23,7 +23,7 @@ pub fn configure_reader(conn: &Connection, enable_mmap: bool) -> Result<(), Stor
     let mmap_size = if enable_mmap { MMAP_BYTES } else { 0 };
     conn.execute_batch(&format!(
         "PRAGMA foreign_keys = ON;
-         PRAGMA cache_size = -16000;
+         PRAGMA cache_size = -4000;
          PRAGMA temp_store = MEMORY;
          PRAGMA busy_timeout = 2000;
          PRAGMA mmap_size = {mmap_size};"
