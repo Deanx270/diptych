@@ -809,6 +809,13 @@ impl ClipStore {
         self.conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
         Ok(dest)
     }
+
+    /// Verifies that `path` is a readable Diptych SQLite snapshot and returns its clip count.
+    pub fn validate_backup_file(path: &Path) -> Result<usize, StoreError> {
+        let conn = Self::open_reader(path, false)?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM clips", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
 }
 
 fn upsert_blob(
