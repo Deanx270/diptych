@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::ptr;
 
-use diptych_core::{ClipId, ClipSummary, SearchIndex, UndoQueue, format_bytes};
+use diptych_core::{ClipId, ClipSummary, SearchIndex, SearchMode, UndoQueue, format_bytes};
 use diptych_platform_win32::{
     RegisteredFormats, SingleInstanceGuard, TrayIcon, WindowHandle, add_clipboard_listener,
     caret_or_cursor_point, clamp_window_to_monitor, flush_ole_clipboard, is_system_dark_mode,
@@ -32,16 +32,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
-    IDI_APPLICATION, KillTimer, LoadCursorW, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowW, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetMessageW, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_ARROW, IDI_APPLICATION, KillTimer, LoadCursorW, LoadIconW, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+    TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 use crate::config::AppConfig;
@@ -50,6 +50,7 @@ use crate::worker::{WM_APP_WORKER_DONE, WorkerEvent, WorkerHandle, WorkerJob, no
 const HOTKEY_ID: i32 = 1;
 const TRAY_ID: u32 = 1;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 2;
+const WM_APP_SHOW_POPUP: u32 = WM_APP + 3;
 const TIMER_UNDO_FLUSH: usize = 1;
 const UNDO_GRACE_MS: i64 = 5_000;
 
@@ -80,6 +81,8 @@ struct AppState {
     storage_rt: Option<ID2D1HwndRenderTarget>,
     summaries: HashMap<ClipId, ClipSummary>,
     index: SearchIndex,
+    fts_generation: u64,
+    hotkey_warning: Option<String>,
     popup: PopupState,
     storage: StorageState,
     undo: UndoQueue,
@@ -149,7 +152,18 @@ fn main() {
     }
 
     let Ok(Some(_instance)) = SingleInstanceGuard::acquire("Local\\DiptychClipboardManager") else {
-        eprintln!("Diptych is already running.");
+        if open_on_start {
+            let class_w = to_wide_null("DiptychMsgWnd");
+            // SAFETY: Static NUL-terminated class name lookup; `PostMessageW` is thread-safe.
+            unsafe {
+                let existing = FindWindowW(class_w.as_ptr(), ptr::null());
+                if !existing.is_null() {
+                    PostMessageW(existing, WM_APP_SHOW_POPUP, 0, 0);
+                }
+            }
+        } else {
+            eprintln!("Diptych is already running.");
+        }
         return;
     };
 
@@ -228,22 +242,22 @@ fn main() {
         .ok();
 
     let _ = add_clipboard_listener(msg_hwnd);
-    let _ = register_global_hotkey(
+    let hotkey_warning = register_global_hotkey(
         msg_hwnd,
         HOTKEY_ID,
         MOD_CONTROL | MOD_NOREPEAT,
         u32::from(VK_OEM_3),
-    );
+    )
+    .err()
+    .map(|_| "Ctrl+` in use by another app — click tray icon to open".to_string());
 
     let icon = load_app_icon();
-    let tray = TrayIcon::add(
-        msg_hwnd,
-        TRAY_ID,
-        WM_TRAY_CALLBACK,
-        icon,
-        "Diptych — Clipboard Manager (Ctrl+`)",
-    )
-    .ok();
+    let tooltip = if hotkey_warning.is_some() {
+        "Diptych — Ctrl+` in use (click to open)"
+    } else {
+        "Diptych — Clipboard Manager (Ctrl+`)"
+    };
+    let tray = TrayIcon::add(msg_hwnd, TRAY_ID, WM_TRAY_CALLBACK, icon, tooltip).ok();
 
     let worker = WorkerHandle::spawn(msg_hwnd, db_path, policy, config.retention_policy());
     worker.send(WorkerJob::LoadInitialSummaries);
@@ -263,6 +277,8 @@ fn main() {
             storage_rt,
             summaries: HashMap::new(),
             index: SearchIndex::new(),
+            fts_generation: 0,
+            hotkey_warning,
             popup: PopupState::default(),
             storage: StorageState::default(),
             undo: UndoQueue::new(UNDO_GRACE_MS),
@@ -394,6 +410,20 @@ fn active_palette(state: &AppState) -> &'static ThemePalette {
 fn refresh_popup_results(state: &mut AppState) {
     let effective = state.popup.effective_query();
     let result = state.index.search(&effective, 250);
+    if result.query.mode == SearchMode::FullText {
+        state.fts_generation = state.fts_generation.wrapping_add(1);
+        let query = result.query.text;
+        state.popup.status_hint = Some("Searching full text (/f)...".to_string());
+        state.popup.rows.clear();
+        state.worker.send(WorkerJob::SearchFullText {
+            generation: state.fts_generation,
+            query,
+            limit: 250,
+        });
+        invalidate(state.popup_hwnd);
+        return;
+    }
+    state.popup.status_hint = state.hotkey_warning.clone();
     let now = now_unix_ms();
     state.popup.rows = result
         .hits
@@ -574,6 +604,33 @@ fn handle_worker_events(state: &mut AppState) {
                 } else {
                     PreviewContent::Note("No inline preview available.".to_string())
                 };
+                invalidate(state.popup_hwnd);
+            }
+            WorkerEvent::FullTextResults { generation, ids } => {
+                if generation != state.fts_generation {
+                    continue;
+                }
+                let now = now_unix_ms();
+                state.popup.rows = ids
+                    .into_iter()
+                    .filter_map(|id| {
+                        let s = state.summaries.get(&id)?;
+                        Some(PopupRow {
+                            id: s.id,
+                            preview: s.preview.clone(),
+                            source_app: s.source_app.clone().unwrap_or_else(|| "System".to_string()),
+                            kind: s.kind,
+                            size_bytes: s.total_size_bytes,
+                            raw_size_bytes: s.raw_size_bytes,
+                            age_label: format_age(now, s.last_used_at_ms),
+                            pinned: s.pinned,
+                        })
+                    })
+                    .collect();
+                state.popup.selected = 0;
+                state.popup.scroll_offset = 0;
+                state.popup.status_hint = Some(format!("{} full-text match(es)", state.popup.rows.len()));
+                request_selected_preview(state);
                 invalidate(state.popup_hwnd);
             }
             WorkerEvent::StorageLoaded { rows, summary } => {
@@ -813,6 +870,10 @@ unsafe extern "system" fn msg_wnd_proc(
             with_app(handle_worker_events);
             0
         }
+        WM_APP_SHOW_POPUP => {
+            with_app(show_popup);
+            0
+        }
         WM_SETTINGCHANGE => {
             with_app(|state| apply_theme_change(state));
             0
@@ -827,7 +888,7 @@ unsafe extern "system" fn msg_wnd_proc(
             let ev = (lparam as u32) & 0xffff;
             if ev == WM_RBUTTONUP {
                 with_app(show_tray_menu);
-            } else if ev == WM_LBUTTONDBLCLK {
+            } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                 with_app(show_popup);
             }
             0

@@ -24,6 +24,11 @@ pub enum WorkerJob {
         privacy: PrivacyFlags,
     },
     LoadPreview(ClipId),
+    SearchFullText {
+        generation: u64,
+        query: String,
+        limit: usize,
+    },
     LoadStorage(StorageQuery),
     LoadFormatsMeta(ClipId),
     PreparePaste {
@@ -49,6 +54,10 @@ pub enum WorkerEvent {
         text: Option<String>,
         png_bytes: Option<Vec<u8>>,
         formats: Vec<StoredFormatMeta>,
+    },
+    FullTextResults {
+        generation: u64,
+        ids: Vec<ClipId>,
     },
     StorageLoaded {
         rows: Vec<ClipSummary>,
@@ -167,6 +176,18 @@ impl WorkerHandle {
                             },
                         );
                     }
+                    WorkerJob::SearchFullText {
+                        generation,
+                        query,
+                        limit,
+                    } => match store.search_full_text(&query, limit) {
+                        Ok(ids) => emit(
+                            &evt_tx,
+                            notify_hwnd,
+                            WorkerEvent::FullTextResults { generation, ids },
+                        ),
+                        Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                    },
                     WorkerJob::LoadStorage(query) => {
                         match (store.query_storage(&query), store.storage_summary()) {
                             (Ok(rows), Ok(summary)) => {
