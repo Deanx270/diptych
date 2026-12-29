@@ -144,11 +144,15 @@ Normal text target: **>= 4.5:1**. Large text / UI boundaries / focus rings: **>=
 ## 5. Key Window Layouts
 
 ### Quick-Paste Popup
-- **Header (`bg.elevated`):** Duplicate Frames mini icon, full-width search bar (`bg.sunken` + `accent.ring` on focus) supporting quick prefixes (`img:`, `vid:`, `file:`, `txt:`, `app:`, `/f`, `/r`), compact filter pills (`All`, `Images`, `Videos`, `Files`, `Text / HTML`).
-- **Split Body:**
-  - **Left (`bg.surface`, ~58%):** Virtualized list. Each row shows cached thumbnail or format monogram (`PNG`, `MP4`, `FILE`, `TXT`), single-line title, compact metadata (`app · time · format`), and right-aligned tabular size. Selected row uses `accent.tint` + `1.5 px` `accent.ring`.
-  - **Right (`bg.elevated`, ~42%, toggleable on narrow widths):** Inline preview (zoomed image/poster frame or monospace snippet), dimensions, lossless format breakdown, original vs stored size, and primary `Paste (Enter)` action.
-- **Footer (`bg.elevated`):** Subtle shortcut hints + `Storage` link in `accent.text`.
+- **Compact default (`376 × 468 DIP`, expands to `760 × 468 DIP` on `F3`):** Content-first floating pocket list anchored near the caret/cursor (clamped to the active monitor work area). Metadata (source app, timestamp, byte size, format breakdown) stays out of popup rows and lives in **Storage Manager** and the on-demand **`F3` Preview Pane**.
+- **Header (`bg.elevated`):** Duplicate Frames mini icon, airy search box (`bg.surface` in Light, `bg.sunken` in Dark, `border.strong` outline), compact single-row filter pills (`All`, `Images`, `Videos`, `Files`, `Text`). Hiding or closing the popup resets the active chip to `All` and clears the search box.
+- **List Body (`bg.surface`):**
+  - Left gutter shows Ditto-style `1`–`9`, `0` quick-paste slot numbers (`Ctrl+1`–`Ctrl+0`) **only when** `All` is active with an empty search box.
+  - **Images:** Full-width aspect-ratio-fitted thumbnail directly in the row (adaptive height `36–68 DIP`, zero `"PNG"` caption or box).
+  - **Videos:** Compact thumbnail + filename.
+  - **Text / Files:** Raw text directly (no `[TXT]`/`[FILE]` badge), up to 2 wrapped lines (`34` or `50 DIP`).
+- **On-Demand Preview Pane (`F3`, off by default):** Shows full snippet or zoomed image, source app, age, stored size, lossless format list, and primary `Paste (Enter)` button.
+- **Footer (`bg.elevated`):** Quiet by default (shows hotkey conflict warning only if needed) + `F3 Preview` / `F3 Hide` and `Storage` link in `accent.text`.
 
 ### Storage Manager (Remastered "Delete Clip Data")
 - **Summary Strip:** Three concise counters — `SQLite Metadata + Thumbs` (stays tiny), `External Media Blobs`, and optional savings note vs raw `Ditto.db` import.
