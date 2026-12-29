@@ -6,6 +6,11 @@ use crate::theme::spacing;
 
 pub const POPUP_COMPACT_WIDTH: f32 = 376.0;
 pub const POPUP_EXPANDED_WIDTH: f32 = 760.0;
+pub const POPUP_PREVIEW_EXTRA: f32 = POPUP_EXPANDED_WIDTH - POPUP_COMPACT_WIDTH;
+pub const POPUP_MIN_WIDTH: f32 = 320.0;
+pub const POPUP_MAX_WIDTH: f32 = 720.0;
+pub const POPUP_MIN_HEIGHT: f32 = 260.0;
+pub const POPUP_MAX_HEIGHT: f32 = 760.0;
 pub const POPUP_CORE_HEIGHT: f32 = 340.0;
 pub const POPUP_CHIP_ROW_HEIGHT: f32 = 28.0;
 pub const POPUP_GROUP_BAR_HEIGHT: f32 = 28.0;
@@ -270,6 +275,8 @@ pub struct PopupState {
     pub scroll_offset: usize,
     pub wheel_accum: i32,
     pub lines_per_clip: u8,
+    pub custom_compact_width: f32,
+    pub custom_height: f32,
     pub scrollbar_dragging: bool,
     pub scrollbar_drag_offset_y: f32,
     pub search_focused: bool,
@@ -387,11 +394,11 @@ impl PopupState {
             ));
             x += 26.0;
         }
-        let root_w = 34.0;
+        let root_w = 42.0;
         let root_label = self
             .active_group
             .and_then(|id| self.group_name(id))
-            .unwrap_or("All");
+            .unwrap_or("Main");
         let chip_w = if self.active_group.is_some() {
             (root_label.chars().count().min(14) as f32 * 6.8 + 16.0).max(40.0)
         } else {
@@ -434,11 +441,31 @@ impl PopupState {
         out
     }
     #[must_use]
-    pub fn desired_width(&self) -> f32 {
-        if self.preview_open {
-            POPUP_EXPANDED_WIDTH
-        } else {
+    pub fn compact_width(&self) -> f32 {
+        if self.custom_compact_width <= 0.0 {
             POPUP_COMPACT_WIDTH
+        } else {
+            self.custom_compact_width
+                .clamp(POPUP_MIN_WIDTH, POPUP_MAX_WIDTH)
+        }
+    }
+
+    #[must_use]
+    pub fn desired_width(&self) -> f32 {
+        let base = self.compact_width();
+        if self.preview_open {
+            base + POPUP_PREVIEW_EXTRA
+        } else {
+            base
+        }
+    }
+
+    #[must_use]
+    pub fn desired_height(&self) -> f32 {
+        if self.custom_height <= 0.0 {
+            POPUP_HEIGHT
+        } else {
+            self.custom_height.clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT)
         }
     }
 
