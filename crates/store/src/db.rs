@@ -100,6 +100,14 @@ pub struct StorageSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRecord {
+    pub id: GroupId,
+    pub name: String,
+    pub parent: Option<GroupId>,
+    pub sort: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteReport {
     pub deleted_clips: usize,
     pub deleted_inline_blobs: usize,
@@ -499,6 +507,96 @@ impl ClipStore {
             params![last_used_at_ms, clip_id.0],
         )?;
         Ok(updated > 0)
+    }
+
+    pub fn set_clip_pinned(&mut self, clip_id: ClipId, pinned: bool) -> Result<bool, StoreError> {
+        let updated = self.conn.execute(
+            "UPDATE clips SET pinned = ?1 WHERE id = ?2",
+            params![i64::from(pinned), clip_id.0],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn set_clip_group(
+        &mut self,
+        clip_id: ClipId,
+        group_id: Option<GroupId>,
+    ) -> Result<bool, StoreError> {
+        let updated = self.conn.execute(
+            "UPDATE clips SET group_id = ?1 WHERE id = ?2",
+            params![group_id.map(|g| g.0), clip_id.0],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn list_groups(&self) -> Result<Vec<GroupRecord>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, name, parent, sort FROM groups ORDER BY sort ASC, name ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let parent: Option<i64> = r.get(2)?;
+            Ok(GroupRecord {
+                id: GroupId(r.get(0)?),
+                name: r.get(1)?,
+                parent: parent.map(GroupId),
+                sort: r.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn create_group(
+        &mut self,
+        name: &str,
+        parent: Option<GroupId>,
+    ) -> Result<GroupRecord, StoreError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidData("group name cannot be empty".to_string()));
+        }
+        let next_sort: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(sort), 0) + 1 FROM groups", [], |r| r.get(0))?;
+        self.conn.execute(
+            "INSERT INTO groups (name, parent, sort) VALUES (?1, ?2, ?3)",
+            params![trimmed, parent.map(|p| p.0), next_sort],
+        )?;
+        Ok(GroupRecord {
+            id: GroupId(self.conn.last_insert_rowid()),
+            name: trimmed.to_string(),
+            parent,
+            sort: next_sort,
+        })
+    }
+
+    pub fn rename_group(&mut self, id: GroupId, name: &str) -> Result<bool, StoreError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidData("group name cannot be empty".to_string()));
+        }
+        let updated = self.conn.execute(
+            "UPDATE groups SET name = ?1 WHERE id = ?2",
+            params![trimmed, id.0],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn delete_group(&mut self, id: GroupId) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let parent: Option<Option<i64>> = tx
+            .query_row("SELECT parent FROM groups WHERE id = ?1", [id.0], |r| r.get(0))
+            .optional()?;
+        let Some(parent) = parent else {
+            return Ok(false);
+        };
+        tx.execute("UPDATE clips SET group_id = NULL WHERE group_id = ?1", [id.0])?;
+        tx.execute(
+            "UPDATE groups SET parent = ?1 WHERE parent = ?2",
+            params![parent, id.0],
+        )?;
+        tx.execute("DELETE FROM groups WHERE id = ?1", [id.0])?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn search_full_text(&self, query: &str, limit: usize) -> Result<Vec<ClipId>, StoreError> {
@@ -964,5 +1062,35 @@ mod tests {
         let updated = store.update_preview(id, "1280 × 720 PNG").unwrap();
         assert_eq!(updated, "1280 × 720 PNG");
         assert_eq!(store.list_summaries(1).unwrap()[0].preview, "1280 × 720 PNG");
+    }
+
+    #[test]
+    fn manages_groups_and_pinned_without_losing_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ClipStore::open(dir.path().join("diptych.db"), StoreOptions::default()).unwrap();
+        let clip_id = match store.insert_clip(text_clip("snippet", 10, false)).unwrap() {
+            InsertOutcome::Inserted(id) => id,
+            _ => unreachable!(),
+        };
+
+        let parent = store.create_group("Work", None).unwrap();
+        let child = store.create_group("SQL", Some(parent.id)).unwrap();
+        assert!(store.rename_group(child.id, "Queries").unwrap());
+        assert!(store.set_clip_group(clip_id, Some(child.id)).unwrap());
+        assert!(store.set_clip_pinned(clip_id, true).unwrap());
+
+        let summary = &store.list_summaries(1).unwrap()[0];
+        assert!(summary.pinned);
+        assert_eq!(summary.group_id, Some(child.id));
+
+        assert!(store.delete_group(parent.id).unwrap());
+        let groups = store.list_groups().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Queries");
+        assert_eq!(groups[0].parent, None);
+
+        assert!(store.delete_group(child.id).unwrap());
+        let summary_after = &store.list_summaries(1).unwrap()[0];
+        assert_eq!(summary_after.group_id, None);
     }
 }

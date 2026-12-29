@@ -10,8 +10,8 @@ pub mod schema;
 
 pub use blob_store::{BlobStore, StoredExternalBlob, SweepReport, decode_payload, encode_if_smaller};
 pub use db::{
-    ClipStore, DeleteReport, InsertOutcome, NewClip, NewFormat, StorageQuery, StorageSort,
-    StorageSummary, StoreOptions, StoredFormatMeta,
+    ClipStore, DeleteReport, GroupRecord, InsertOutcome, NewClip, NewFormat, StorageQuery,
+    StorageSort, StorageSummary, StoreOptions, StoredFormatMeta,
 };
 pub use ditto_import::{
     DibEquivFn, DibToPngFn, DittoImportReport, DittoProgress, DittoScanReport, ImportCallbacks,

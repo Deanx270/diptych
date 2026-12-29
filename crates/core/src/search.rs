@@ -240,6 +240,24 @@ impl SearchIndex {
         false
     }
 
+    /// Updates a clip's group assignment in memory.
+    pub fn set_group(&mut self, id: ClipId, group_id: Option<GroupId>) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.alive && e.id == id) {
+            entry.group_id = group_id;
+            return true;
+        }
+        false
+    }
+
+    /// Clears a deleted group from all in-memory clip entries without deleting clips.
+    pub fn clear_group(&mut self, group_id: GroupId) {
+        for entry in &mut self.entries {
+            if entry.alive && entry.group_id == Some(group_id) {
+                entry.group_id = None;
+            }
+        }
+    }
+
     /// Returns the preview string for a live clip ID, if present.
     #[must_use]
     pub fn preview_of(&self, id: ClipId) -> Option<&str> {
@@ -279,6 +297,17 @@ impl SearchIndex {
     /// Filters and ranks live entries synchronously using `frizbee`.
     #[must_use]
     pub fn search(&self, raw_query: &str, limit: usize) -> SearchResult {
+        self.search_in_group(raw_query, None, limit)
+    }
+
+    /// Filters and ranks live entries within an optional group, keeping pinned clips on top when browsing.
+    #[must_use]
+    pub fn search_in_group(
+        &self,
+        raw_query: &str,
+        group_filter: Option<GroupId>,
+        limit: usize,
+    ) -> SearchResult {
         let query = SearchQuery::parse(raw_query);
         if limit == 0 || query.mode != SearchMode::InMemory {
             return SearchResult {
@@ -290,6 +319,11 @@ impl SearchIndex {
         let mut candidates: Vec<&IndexEntry> = Vec::with_capacity(self.live_count);
         for entry in &self.entries {
             if !entry.alive {
+                continue;
+            }
+            if let Some(gid) = group_filter
+                && entry.group_id != Some(gid)
+            {
                 continue;
             }
             if let Some(kind) = query.kind_filter
@@ -345,9 +379,16 @@ impl SearchIndex {
                 .collect()
         };
 
+        let browse = query.text.is_empty();
         hits.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
+            let pin_ord = if browse {
+                b.pinned.cmp(&a.pinned)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            pin_ord
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| b.pinned.cmp(&a.pinned))
                 .then_with(|| b.last_used_at_ms.cmp(&a.last_used_at_ms))
                 .then_with(|| b.id.cmp(&a.id))
         });
@@ -446,6 +487,28 @@ mod tests {
         idx.compact();
         assert!(idx.arena_bytes() < before);
         assert_eq!(idx.preview_of(ClipId(2)), Some("keep me"));
+    }
+
+    #[test]
+    fn pinned_clips_float_to_top_and_group_filter_scopes_results() {
+        let mut idx = SearchIndex::new();
+        idx.push(&summary(1, "old pinned", "App", ClipKind::Text, 10));
+        idx.push(&summary(2, "new unpinned", "App", ClipKind::Text, 99));
+        idx.push(&summary(3, "work note", "App", ClipKind::Text, 50));
+        assert!(idx.set_pinned(ClipId(1), true));
+        assert!(idx.set_group(ClipId(3), Some(GroupId(7))));
+
+        let browse = idx.search("", 10);
+        assert_eq!(browse.hits[0].id, ClipId(1));
+        assert_eq!(browse.hits[1].id, ClipId(2));
+
+        let grouped = idx.search_in_group("", Some(GroupId(7)), 10);
+        assert_eq!(grouped.hits.len(), 1);
+        assert_eq!(grouped.hits[0].id, ClipId(3));
+
+        idx.clear_group(GroupId(7));
+        assert!(idx.search_in_group("", Some(GroupId(7)), 10).hits.is_empty());
+        assert_eq!(idx.group_of(ClipId(3)), None);
     }
 
     #[test]
