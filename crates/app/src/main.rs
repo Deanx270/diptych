@@ -32,9 +32,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture,
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_ESCAPE, VK_F3, VK_F7, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
+    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture, SetCapture,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_F3, VK_F7, VK_HOME, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RWIN,
+    VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
@@ -45,7 +46,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
     SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TrackPopupMenu, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR,
+    TrackPopupMenu, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
@@ -448,6 +449,7 @@ fn active_palette(state: &AppState) -> &'static ThemePalette {
 }
 
 fn refresh_popup_results(state: &mut AppState) {
+    state.popup.wheel_accum = 0;
     let effective = state.popup.effective_query();
     let result = state
         .index
@@ -460,6 +462,26 @@ fn refresh_popup_results(state: &mut AppState) {
         state.worker.send(WorkerJob::SearchFullText {
             generation: state.fts_generation,
             query,
+            limit: 250,
+        });
+        invalidate(state.popup_hwnd);
+        return;
+    }
+    if result.query.mode == SearchMode::Regex {
+        state.fts_generation = state.fts_generation.wrapping_add(1);
+        let pattern = result.query.text;
+        if pattern.is_empty() {
+            state.popup.status_hint = Some("Type a regex pattern after /r ".to_string());
+            state.popup.rows.clear();
+            invalidate(state.popup_hwnd);
+            return;
+        }
+        state.popup.status_hint = Some("Searching regex (/r)...".to_string());
+        state.popup.rows.clear();
+        state.worker.send(WorkerJob::SearchRegex {
+            generation: state.fts_generation,
+            pattern,
+            group_filter: state.popup.active_group,
             limit: 250,
         });
         invalidate(state.popup_hwnd);
@@ -773,6 +795,8 @@ fn show_popup(state: &mut AppState, mode: PopupAnchorMode) {
     state.popup.query.clear();
     state.popup.selected = 0;
     state.popup.scroll_offset = 0;
+    state.popup.wheel_accum = 0;
+    state.popup.scrollbar_dragging = false;
     state.popup.search_focused = true;
     state.popup.caret_visible = true;
     state.popup.hovered = None;
@@ -810,6 +834,9 @@ fn hide_popup(state: &mut AppState) {
     state.popup.hovered = None;
     state.popup.group_prompt = None;
     state.popup.move_picker_open = false;
+    state.popup.special_paste_open = false;
+    state.popup.wheel_accum = 0;
+    state.popup.scrollbar_dragging = false;
     sync_caret_timer(state);
     unsafe {
         ShowWindow(state.popup_hwnd.as_raw(), SW_HIDE);
@@ -1190,6 +1217,46 @@ fn handle_worker_events(state: &mut AppState) {
                 state.popup.scroll_offset = 0;
                 state.popup.status_hint = Some(format!("{} full-text match(es)", state.popup.rows.len()));
                 request_selected_preview(state);
+                queue_visible_popup_thumbs(state);
+                invalidate(state.popup_hwnd);
+            }
+            WorkerEvent::RegexResults {
+                generation,
+                ids,
+                error,
+            } => {
+                if generation != state.fts_generation {
+                    continue;
+                }
+                if let Some(err) = error {
+                    state.popup.rows.clear();
+                    state.popup.status_hint = Some(err);
+                    invalidate(state.popup_hwnd);
+                    continue;
+                }
+                let now = now_unix_ms();
+                state.popup.rows = ids
+                    .into_iter()
+                    .filter_map(|id| {
+                        let s = state.summaries.get(&id)?;
+                        Some(PopupRow {
+                            id: s.id,
+                            preview: s.preview.clone(),
+                            source_app: s.source_app.clone().unwrap_or_else(|| "System".to_string()),
+                            kind: s.kind,
+                            size_bytes: s.total_size_bytes,
+                            raw_size_bytes: s.raw_size_bytes,
+                            age_label: format_age(now, s.last_used_at_ms),
+                            pinned: s.pinned,
+                            group_id: s.group_id,
+                        })
+                    })
+                    .collect();
+                state.popup.selected = 0;
+                state.popup.scroll_offset = 0;
+                state.popup.status_hint = Some(format!("{} regex match(es)", state.popup.rows.len()));
+                request_selected_preview(state);
+                queue_visible_popup_thumbs(state);
                 invalidate(state.popup_hwnd);
             }
             WorkerEvent::StorageLoaded { rows, summary } => {
@@ -1561,6 +1628,22 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             0
         }
+        WM_SYSKEYDOWN => {
+            let vk = wparam as u16;
+            if vk == u16::from(b'P') {
+                with_app(|state| {
+                    state.popup.special_paste_open = !state.popup.special_paste_open;
+                    state.popup.move_picker_open = false;
+                    state.popup.group_prompt = None;
+                    let (w, h) = client_size(state.popup_hwnd);
+                    state.popup.clamp_selection(w, h);
+                    queue_visible_popup_thumbs(state);
+                    invalidate(state.popup_hwnd);
+                });
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_KEYDOWN => {
             let vk = wparam as u16;
             let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
@@ -1603,7 +1686,10 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
                 match vk {
                 VK_ESCAPE => {
-                    if state.popup.move_picker_open {
+                    if state.popup.special_paste_open {
+                        state.popup.special_paste_open = false;
+                        invalidate(state.popup_hwnd);
+                    } else if state.popup.move_picker_open {
                         state.popup.move_picker_open = false;
                         invalidate(state.popup_hwnd);
                     } else if !state.popup.query.is_empty() {
@@ -1659,11 +1745,43 @@ unsafe extern "system" fn popup_wnd_proc(
                     queue_visible_popup_thumbs(state);
                     invalidate(state.popup_hwnd);
                 }
+                VK_PRIOR => {
+                    let (w, h) = client_size(state.popup_hwnd);
+                    state.popup.move_selection(-6, w, h);
+                    request_selected_preview(state);
+                    queue_visible_popup_thumbs(state);
+                    invalidate(state.popup_hwnd);
+                }
+                VK_NEXT => {
+                    let (w, h) = client_size(state.popup_hwnd);
+                    state.popup.move_selection(6, w, h);
+                    request_selected_preview(state);
+                    queue_visible_popup_thumbs(state);
+                    invalidate(state.popup_hwnd);
+                }
+                VK_HOME if ctrl || state.popup.query.is_empty() => {
+                    let (w, h) = client_size(state.popup_hwnd);
+                    let delta = -(state.popup.selected as isize);
+                    state.popup.move_selection(delta, w, h);
+                    request_selected_preview(state);
+                    queue_visible_popup_thumbs(state);
+                    invalidate(state.popup_hwnd);
+                }
+                VK_END if ctrl || state.popup.query.is_empty() => {
+                    let (w, h) = client_size(state.popup_hwnd);
+                    let last = state.popup.rows.len().saturating_sub(1);
+                    let delta = last as isize - state.popup.selected as isize;
+                    state.popup.move_selection(delta, w, h);
+                    request_selected_preview(state);
+                    queue_visible_popup_thumbs(state);
+                    invalidate(state.popup_hwnd);
+                }
                 VK_RETURN => {
                     if let Some(row) = state.popup.selected_row() {
                         state.worker.send(WorkerJob::PreparePaste {
                             id: row.id,
                             plain_text: shift,
+                            transform: None,
                             target_hwnd: state.last_foreground,
                             update_order: state.config.update_order_on_paste,
                         });
@@ -1681,6 +1799,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         state.worker.send(WorkerJob::PreparePaste {
                             id: row.id,
                             plain_text: shift,
+                            transform: None,
                             target_hwnd: state.last_foreground,
                             update_order: state.config.update_order_on_paste,
                         });
@@ -1764,6 +1883,9 @@ unsafe extern "system" fn popup_wnd_proc(
                             | PopupHit::GroupAdd
                             | PopupHit::GroupDelete(_)
                             | PopupHit::MoveTarget(_)
+                            | PopupHit::SpecialPaste(_)
+                            | PopupHit::ScrollbarThumb
+                            | PopupHit::ScrollbarTrack
                             | PopupHit::PasteButton
                             | PopupHit::PreviewToggle
                             | PopupHit::StorageLink,
@@ -1782,6 +1904,17 @@ unsafe extern "system" fn popup_wnd_proc(
             let (x, y) = lparam_point(lparam);
             with_app(|state| {
                 let (w, h) = client_size(state.popup_hwnd);
+                if state.popup.scrollbar_dragging {
+                    if let Some((track, thumb)) = state.popup.scrollbar_metrics(w, h) {
+                        let span = (track.height() - thumb.height()).max(1.0);
+                        let ratio = (y - state.popup.scrollbar_drag_offset_y - track.top) / span;
+                        if state.popup.scroll_to_ratio(ratio, w, h) {
+                            queue_visible_popup_thumbs(state);
+                            invalidate(state.popup_hwnd);
+                        }
+                    }
+                    return;
+                }
                 let next = state.popup.hit_test(w, h, x, y);
                 if next != state.popup.hovered {
                     state.popup.hovered = next;
@@ -1790,28 +1923,57 @@ unsafe extern "system" fn popup_wnd_proc(
             });
             0
         }
+        WM_LBUTTONUP => {
+            let mut release = false;
+            with_app(|state| {
+                if state.popup.scrollbar_dragging {
+                    state.popup.scrollbar_dragging = false;
+                    release = true;
+                    invalidate(state.popup_hwnd);
+                }
+            });
+            if release {
+                unsafe { ReleaseCapture() };
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|state| {
+                if state.popup.scrollbar_dragging {
+                    state.popup.scrollbar_dragging = false;
+                    invalidate(state.popup_hwnd);
+                }
+            });
+            0
+        }
         WM_MOUSELEAVE => {
             with_app(|state| {
-                if state.popup.hovered.take().is_some() {
+                if !state.popup.scrollbar_dragging && state.popup.hovered.take().is_some() {
                     invalidate(state.popup_hwnd);
                 }
             });
             0
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam >> 16) as i16) / 120;
+            let raw_delta = ((wparam >> 16) as i16) as i32;
             with_app(|state| {
-                let (w, h) = client_size(state.popup_hwnd);
-                state.popup.move_selection(-isize::from(delta), w, h);
-                request_selected_preview(state);
-                queue_visible_popup_thumbs(state);
-                invalidate(state.popup_hwnd);
+                state.popup.wheel_accum += raw_delta;
+                let steps = state.popup.wheel_accum / 60;
+                if steps != 0 {
+                    state.popup.wheel_accum -= steps * 60;
+                    let (w, h) = client_size(state.popup_hwnd);
+                    if state.popup.scroll_by(-steps as isize, w, h) {
+                        queue_visible_popup_thumbs(state);
+                        invalidate(state.popup_hwnd);
+                    }
+                }
             });
             0
         }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
             let mut start_drag = false;
+            let mut capture_scrollbar = false;
             with_app(|state| {
                 let (w, h) = client_size(state.popup_hwnd);
                 if let Some(hit) = state.popup.hit_test(w, h, x, y) {
@@ -1883,6 +2045,38 @@ unsafe extern "system" fn popup_wnd_proc(
                                 invalidate(state.popup_hwnd);
                             }
                         }
+                        PopupHit::SpecialPaste(transform) => {
+                            if let Some(id) = state.popup.selected_row().map(|r| r.id) {
+                                state.popup.special_paste_open = false;
+                                state.worker.send(WorkerJob::PreparePaste {
+                                    id,
+                                    plain_text: true,
+                                    transform: Some(transform),
+                                    target_hwnd: state.last_foreground,
+                                    update_order: state.config.update_order_on_paste,
+                                });
+                            }
+                        }
+                        PopupHit::ScrollbarThumb => {
+                            if let Some((_, thumb)) = state.popup.scrollbar_metrics(w, h) {
+                                state.popup.scrollbar_dragging = true;
+                                state.popup.scrollbar_drag_offset_y = y - thumb.top;
+                                capture_scrollbar = true;
+                                invalidate(state.popup_hwnd);
+                            }
+                        }
+                        PopupHit::ScrollbarTrack => {
+                            if let Some((track, thumb)) = state.popup.scrollbar_metrics(w, h) {
+                                let span = (track.height() - thumb.height()).max(1.0);
+                                let ratio = (y - track.top - thumb.height() * 0.5) / span;
+                                state.popup.scroll_to_ratio(ratio, w, h);
+                                state.popup.scrollbar_dragging = true;
+                                state.popup.scrollbar_drag_offset_y = thumb.height() * 0.5;
+                                capture_scrollbar = true;
+                                queue_visible_popup_thumbs(state);
+                                invalidate(state.popup_hwnd);
+                            }
+                        }
                         PopupHit::Row(idx) => {
                             state.popup.search_focused = true;
                             state.popup.selected = idx;
@@ -1894,6 +2088,7 @@ unsafe extern "system" fn popup_wnd_proc(
                                 state.worker.send(WorkerJob::PreparePaste {
                                     id: row.id,
                                     plain_text: false,
+                                    transform: None,
                                     target_hwnd: state.last_foreground,
                                     update_order: state.config.update_order_on_paste,
                                 });
@@ -1906,7 +2101,12 @@ unsafe extern "system" fn popup_wnd_proc(
                     start_drag = true;
                 }
             });
-            if start_drag {
+            if capture_scrollbar {
+                // SAFETY: Captures mouse drag events for scrollbar scrubbing until button release.
+                unsafe {
+                    SetCapture(hwnd);
+                }
+            } else if start_drag {
                 // SAFETY: Transfers mouse capture to Windows caption drag loop for `hwnd`.
                 unsafe {
                     ReleaseCapture();
@@ -1942,6 +2142,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     state.worker.send(WorkerJob::PreparePaste {
                         id: row.id,
                         plain_text: false,
+                        transform: None,
                         target_hwnd: state.last_foreground,
                         update_order: state.config.update_order_on_paste,
                     });

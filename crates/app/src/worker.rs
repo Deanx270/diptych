@@ -9,12 +9,14 @@ use diptych_capture::{
 };
 use diptych_core::{
     ClipId, ClipSummary, FormatId, FormatPolicy, GroupId, PrivacyFlags, RawClip, RetentionPolicy,
+    TextTransform, apply_text_transform,
 };
 use diptych_platform_win32::{WindowHandle, is_local_fixed_drive};
 use diptych_store::{
     ClipStore, DeleteReport, GroupRecord, InsertOutcome, StorageQuery, StorageSummary,
     StoreOptions, StoredFormatMeta,
 };
+use regex::RegexBuilder;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_APP_WORKER_DONE: u32 = WM_APP + 1;
@@ -51,11 +53,18 @@ pub enum WorkerJob {
         query: String,
         limit: usize,
     },
+    SearchRegex {
+        generation: u64,
+        pattern: String,
+        group_filter: Option<GroupId>,
+        limit: usize,
+    },
     LoadStorage(StorageQuery),
     LoadFormatsMeta(ClipId),
     PreparePaste {
         id: ClipId,
         plain_text: bool,
+        transform: Option<TextTransform>,
         target_hwnd: WindowHandle,
         update_order: bool,
     },
@@ -104,6 +113,11 @@ pub enum WorkerEvent {
     FullTextResults {
         generation: u64,
         ids: Vec<ClipId>,
+    },
+    RegexResults {
+        generation: u64,
+        ids: Vec<ClipId>,
+        error: Option<String>,
     },
     StorageLoaded {
         rows: Vec<ClipSummary>,
@@ -336,6 +350,52 @@ impl WorkerHandle {
                         ),
                         Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
                     },
+                    WorkerJob::SearchRegex {
+                        generation,
+                        pattern,
+                        group_filter,
+                        limit,
+                    } => {
+                        let compiled = RegexBuilder::new(&pattern)
+                            .case_insensitive(true)
+                            .size_limit(2 * 1024 * 1024)
+                            .build();
+                        match compiled {
+                            Ok(re) => {
+                                let ids = store
+                                    .list_summaries(25_000)
+                                    .map(|list| {
+                                        list.into_iter()
+                                            .filter(|s| {
+                                                group_filter.is_none_or(|g| s.group_id == Some(g))
+                                                    && re.is_match(&s.preview)
+                                            })
+                                            .take(limit)
+                                            .map(|s| s.id)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                emit(
+                                    &evt_tx,
+                                    notify_hwnd,
+                                    WorkerEvent::RegexResults {
+                                        generation,
+                                        ids,
+                                        error: None,
+                                    },
+                                );
+                            }
+                            Err(err) => emit(
+                                &evt_tx,
+                                notify_hwnd,
+                                WorkerEvent::RegexResults {
+                                    generation,
+                                    ids: Vec::new(),
+                                    error: Some(format!("Invalid regex: {err}")),
+                                },
+                            ),
+                        }
+                    }
                     WorkerJob::LoadStorage(query) => {
                         match (store.query_storage(&query), store.storage_summary()) {
                             (Ok(rows), Ok(summary)) => {
@@ -355,10 +415,11 @@ impl WorkerHandle {
                     WorkerJob::PreparePaste {
                         id,
                         plain_text,
+                        transform,
                         target_hwnd,
                         update_order,
                     } => {
-                        let payload = load_paste_payload(&store, id, plain_text);
+                        let payload = load_paste_payload(&store, id, plain_text || transform.is_some(), transform);
                         match payload {
                             Ok(formats) if !formats.is_empty() => {
                                 if update_order {
@@ -466,12 +527,24 @@ fn load_paste_payload(
     store: &ClipStore,
     id: ClipId,
     plain_text: bool,
+    transform: Option<TextTransform>,
 ) -> Result<Vec<(FormatId, Vec<u8>)>, String> {
     if plain_text {
         let id_fmt = FormatId::new(FormatId::UNICODE_TEXT);
         let bytes = store
             .read_format_bytes(id, &id_fmt)
             .map_err(|e| e.to_string())?;
+        if let Some(t) = transform
+            && let Some(text) = diptych_capture::decode_utf16_le_text(&bytes)
+        {
+            let transformed = apply_text_transform(&text, t);
+            let mut wide: Vec<u8> = transformed
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            wide.extend_from_slice(&[0, 0]);
+            return Ok(vec![(id_fmt, wide)]);
+        }
         return Ok(vec![(id_fmt, bytes)]);
     }
 
