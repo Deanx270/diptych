@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use diptych_core::format_policy::{
@@ -6,7 +8,7 @@ use diptych_core::format_policy::{
 };
 use diptych_core::{FormatPolicy, RetentionPolicy};
 use diptych_platform_win32::PopupAnchorMode;
-use diptych_ui::ThemeMode;
+use diptych_ui::{PlacementChoice, ThemeMode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -16,6 +18,7 @@ pub enum ConfigPlacement {
     Caret,
     Cursor,
     Center,
+    Previous,
 }
 
 impl From<ConfigPlacement> for PopupAnchorMode {
@@ -24,6 +27,29 @@ impl From<ConfigPlacement> for PopupAnchorMode {
             ConfigPlacement::Caret => Self::Caret,
             ConfigPlacement::Cursor => Self::Cursor,
             ConfigPlacement::Center => Self::Center,
+            ConfigPlacement::Previous => Self::Previous,
+        }
+    }
+}
+
+impl From<ConfigPlacement> for PlacementChoice {
+    fn from(value: ConfigPlacement) -> Self {
+        match value {
+            ConfigPlacement::Caret => Self::Caret,
+            ConfigPlacement::Cursor => Self::Cursor,
+            ConfigPlacement::Center => Self::Center,
+            ConfigPlacement::Previous => Self::Previous,
+        }
+    }
+}
+
+impl From<PlacementChoice> for ConfigPlacement {
+    fn from(value: PlacementChoice) -> Self {
+        match value {
+            PlacementChoice::Caret => Self::Caret,
+            PlacementChoice::Cursor => Self::Cursor,
+            PlacementChoice::Center => Self::Center,
+            PlacementChoice::Previous => Self::Previous,
         }
     }
 }
@@ -47,11 +73,27 @@ impl From<ConfigTheme> for ThemeMode {
     }
 }
 
+impl From<ThemeMode> for ConfigTheme {
+    fn from(value: ThemeMode) -> Self {
+        match value {
+            ThemeMode::System => Self::System,
+            ThemeMode::Dark => Self::Dark,
+            ThemeMode::Light => Self::Light,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub hotkey: String,
     pub theme: ConfigTheme,
     pub placement: ConfigPlacement,
+    pub popup_x: Option<i32>,
+    pub popup_y: Option<i32>,
+    pub hide_on_hotkey_if_visible: bool,
+    pub paste_after_select: bool,
+    pub update_order_on_paste: bool,
     pub data_dir: Option<PathBuf>,
     pub max_total_bytes: Option<u64>,
     pub max_clips: Option<usize>,
@@ -62,13 +104,20 @@ pub struct AppConfig {
     pub zstd_threshold_bytes: u64,
     pub excluded_apps: Vec<String>,
     pub custom_format_allowlist: Vec<String>,
+    pub per_app_paste: HashMap<String, String>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            hotkey: "Ctrl+`".to_string(),
             theme: ConfigTheme::System,
             placement: ConfigPlacement::Caret,
+            popup_x: None,
+            popup_y: None,
+            hide_on_hotkey_if_visible: true,
+            paste_after_select: true,
+            update_order_on_paste: true,
             data_dir: None,
             max_total_bytes: Some(1024 * 1024 * 1024),
             max_clips: Some(25_000),
@@ -79,6 +128,7 @@ impl Default for AppConfig {
             zstd_threshold_bytes: DEFAULT_ZSTD_THRESHOLD_BYTES,
             excluded_apps: Vec::new(),
             custom_format_allowlist: Vec::new(),
+            per_app_paste: HashMap::new(),
         }
     }
 }
@@ -126,6 +176,22 @@ impl AppConfig {
         base.join("diptych.db")
     }
 
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = toml::to_string_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, body)?;
+        fs::rename(&tmp, path)
+    }
+
+    #[must_use]
+    pub fn popup_previous_pos(&self) -> Option<(i32, i32)> {
+        self.popup_x.zip(self.popup_y)
+    }
+
     #[must_use]
     pub fn format_policy(&self) -> FormatPolicy {
         FormatPolicy {
@@ -150,6 +216,18 @@ impl AppConfig {
             exempt_grouped: true,
         }
     }
+}
+
+pub fn parse_excluded_apps(raw: &str) -> Vec<String> {
+    raw.split([';', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+pub fn format_excluded_apps(apps: &[String]) -> String {
+    apps.join("; ")
 }
 
 fn read_config(path: &Path) -> AppConfig {

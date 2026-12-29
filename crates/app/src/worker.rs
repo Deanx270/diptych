@@ -42,6 +42,11 @@ pub enum WorkerJob {
         id: ClipId,
         plain_text: bool,
         target_hwnd: WindowHandle,
+        update_order: bool,
+    },
+    UpdatePolicies {
+        format_policy: FormatPolicy,
+        retention_policy: RetentionPolicy,
     },
     DeleteClips(Vec<ClipId>),
     RunRetention,
@@ -101,8 +106,8 @@ impl WorkerHandle {
     pub fn spawn(
         notify_hwnd: WindowHandle,
         db_path: PathBuf,
-        format_policy: FormatPolicy,
-        retention_policy: RetentionPolicy,
+        mut format_policy: FormatPolicy,
+        mut retention_policy: RetentionPolicy,
     ) -> Self {
         let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
@@ -274,11 +279,14 @@ impl WorkerHandle {
                         id,
                         plain_text,
                         target_hwnd,
+                        update_order,
                     } => {
                         let payload = load_paste_payload(&store, id, plain_text);
                         match payload {
                             Ok(formats) if !formats.is_empty() => {
-                                let _ = store.touch_last_used(id, now_unix_ms());
+                                if update_order {
+                                    let _ = store.touch_last_used(id, now_unix_ms());
+                                }
                                 emit(
                                     &evt_tx,
                                     notify_hwnd,
@@ -291,6 +299,13 @@ impl WorkerHandle {
                             Ok(_) => {}
                             Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err)),
                         }
+                    }
+                    WorkerJob::UpdatePolicies {
+                        format_policy: next_fmt,
+                        retention_policy: next_ret,
+                    } => {
+                        format_policy = next_fmt;
+                        retention_policy = next_ret;
                     }
                     WorkerJob::DeleteClips(ids) => match store.delete_clips_batch(&ids) {
                         Ok(report) => {
