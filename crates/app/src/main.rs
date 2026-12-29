@@ -19,9 +19,9 @@ use diptych_platform_win32::{
     clamp_window_to_monitor, drag_threshold, extract_dropped_files, flush_ole_clipboard,
     format_hotkey, format_modifier_prefix, is_system_dark_mode, parse_global_hotkey,
     parse_key_combo, pick_open_file, position_popup_with_previous, process_name_for_hwnd,
-    read_clipboard_clip,
-    register_global_hotkey, remove_clipboard_listener, resolve_write_format_id, restore_foreground,
-    send_ctrl_v, send_key_combo, set_autostart, start_ole_drag, to_wide_null,
+    read_clipboard_clip, register_global_hotkey, register_taskbar_created_msg,
+    remove_clipboard_listener, resolve_write_format_id, restore_foreground, send_ctrl_v,
+    send_key_combo, set_autostart, set_window_opacity, start_ole_drag, to_wide_null,
     unregister_global_hotkey, write_clipboard_formats,
 };
 use diptych_store::{StorageQuery, StorageSort};
@@ -55,14 +55,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
     IDI_APPLICATION, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_OK,
     MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW,
-    PostMessageW, PostQuitMessage,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage,
     RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
     WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
     WM_COMMAND, WM_DESTROY, WM_DROPFILES, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
@@ -237,6 +238,8 @@ struct AppState {
     copy_buffers: [Option<ClipFormats>; 3],
     pending_copy_buffer: Option<usize>,
     buffer_hotkey_status: Vec<String>,
+    last_capture_ms: i64,
+    taskbar_created_msg: u32,
     undo: UndoQueue,
     worker: WorkerHandle,
     tray: Option<TrayIcon>,
@@ -386,6 +389,8 @@ fn main() {
         WindowHandle::NULL,
     );
     accept_file_drops(popup_hwnd);
+    set_window_opacity(popup_hwnd, config.popup_opacity_pct);
+    let lines_per_clip = config.lines_per_clip;
     let storage_hwnd = create_window(
         0,
         &storage_class,
@@ -456,6 +461,7 @@ fn main() {
         .ok();
 
     let _ = add_clipboard_listener(msg_hwnd);
+    let taskbar_created_msg = register_taskbar_created_msg();
     let active_hotkey = parse_global_hotkey(&config.hotkey).unwrap_or_default();
     let hotkey_warning = try_register_hotkey(msg_hwnd, &active_hotkey);
     let buffer_hotkey_status = register_copy_buffer_hotkeys(msg_hwnd, &config.copy_buffers);
@@ -497,7 +503,10 @@ fn main() {
             index: SearchIndex::new(),
             fts_generation: 0,
             hotkey_warning,
-            popup: PopupState::default(),
+            popup: PopupState {
+                lines_per_clip,
+                ..PopupState::default()
+            },
             storage: StorageState::default(),
             settings: SettingsState::default(),
             props: PropertiesState::default(),
@@ -509,6 +518,8 @@ fn main() {
             copy_buffers: [None, None, None],
             pending_copy_buffer: None,
             buffer_hotkey_status,
+            last_capture_ms: 0,
+            taskbar_created_msg,
             undo: UndoQueue::new(UNDO_GRACE_MS),
             worker,
             tray,
@@ -1436,6 +1447,13 @@ fn handle_worker_events(state: &mut AppState) {
                         parent: g.parent,
                     })
                     .collect();
+                state.popup.groups_open = state
+                    .config
+                    .groups_bar_open
+                    .unwrap_or(!state.popup.groups.is_empty());
+                let (w, h) = client_size(state.popup_hwnd);
+                state.popup.clamp_selection(w, h);
+                queue_visible_popup_thumbs(state);
                 invalidate(state.popup_hwnd);
             }
             WorkerEvent::GroupCreated {
@@ -2238,6 +2256,8 @@ fn execute_row_menu_action(state: &mut AppState, action: RowMenuAction, snap: &R
         RowMenuAction::TogglePin => toggle_selected_pin(state),
         RowMenuAction::ToggleGroupsBar => {
             state.popup.groups_open = !state.popup.groups_open;
+            state.config.groups_bar_open = Some(state.popup.groups_open);
+            let _ = state.config.save(&state.config_path);
             state.popup.move_picker_open = false;
             state.popup.group_prompt = None;
             let (w, h) = client_size(state.popup_hwnd);
@@ -2486,12 +2506,21 @@ unsafe extern "system" fn msg_wnd_proc(
                 if state.paused && pending_slot.is_none() {
                     return;
                 }
+                let now = now_unix_ms();
+                if pending_slot.is_none()
+                    && state.config.ignore_debounce_ms > 0
+                    && now.saturating_sub(state.last_capture_ms)
+                        < state.config.ignore_debounce_ms as i64
+                {
+                    return;
+                }
                 if let Ok(Some((raw, privacy))) = read_clipboard_clip(
                     state.msg_hwnd,
                     state.registered,
-                    now_unix_ms(),
+                    now,
                     &state.config.format_policy(),
                 ) {
+                    state.last_capture_ms = now;
                     if let Some(slot) = pending_slot
                         && slot < state.copy_buffers.len()
                     {
@@ -2513,6 +2542,16 @@ unsafe extern "system" fn msg_wnd_proc(
                 }
             });
             0
+        }
+        WM_POWERBROADCAST => {
+            let ev = wparam as u32;
+            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                with_app(|state| {
+                    remove_clipboard_listener(state.msg_hwnd);
+                    let _ = add_clipboard_listener(state.msg_hwnd);
+                });
+            }
+            1
         }
         WM_HOTKEY => {
             let hk_id = wparam as i32;
@@ -2744,7 +2783,27 @@ unsafe extern "system" fn msg_wnd_proc(
             unsafe { PostQuitMessage(0) };
             0
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        other => {
+            let mut handled = false;
+            with_app(|state| {
+                if state.taskbar_created_msg != 0 && other == state.taskbar_created_msg {
+                    remove_clipboard_listener(state.msg_hwnd);
+                    let _ = add_clipboard_listener(state.msg_hwnd);
+                    let icon = load_app_icon();
+                    let tooltip =
+                        tray_tooltip(&state.active_hotkey, state.hotkey_warning.is_some());
+                    state.tray =
+                        TrayIcon::add(state.msg_hwnd, TRAY_ID, WM_TRAY_CALLBACK, icon, &tooltip)
+                            .ok();
+                    handled = true;
+                }
+            });
+            if handled {
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
     }
 }
 
@@ -2921,6 +2980,8 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
                 key if ctrl && key == u16::from(b'G') => {
                     state.popup.groups_open = !state.popup.groups_open;
+                    state.config.groups_bar_open = Some(state.popup.groups_open);
+                    let _ = state.config.save(&state.config_path);
                     state.popup.move_picker_open = false;
                     state.popup.group_prompt = None;
                     let (w, h) = client_size(state.popup_hwnd);

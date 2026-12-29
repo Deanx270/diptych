@@ -115,6 +115,10 @@ pub struct AppConfig {
     pub custom_format_allowlist: Vec<String>,
     pub per_app_paste: HashMap<String, String>,
     pub copy_buffers: [CopyBufferConfig; 3],
+    pub groups_bar_open: Option<bool>,
+    pub ignore_debounce_ms: u64,
+    pub popup_opacity_pct: u8,
+    pub lines_per_clip: u8,
 }
 
 impl Default for AppConfig {
@@ -141,6 +145,10 @@ impl Default for AppConfig {
             custom_format_allowlist: Vec::new(),
             per_app_paste: HashMap::new(),
             copy_buffers: Default::default(),
+            groups_bar_open: None,
+            ignore_debounce_ms: 0,
+            popup_opacity_pct: 100,
+            lines_per_clip: 2,
         }
     }
 }
