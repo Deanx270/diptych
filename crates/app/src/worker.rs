@@ -3,7 +3,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use diptych_capture::{prepare_clip, synthesize_dib_from_png};
+use diptych_capture::{
+    THUMBNAIL_MAX_EDGE, encode_dib_to_png, generate_png_thumbnail, prepare_clip,
+    synthesize_dib_from_png,
+};
 use diptych_core::{
     ClipId, ClipSummary, FormatId, FormatPolicy, PrivacyFlags, RawClip, RetentionPolicy,
 };
@@ -24,6 +27,10 @@ pub enum WorkerJob {
         privacy: PrivacyFlags,
     },
     LoadPreview(ClipId),
+    LoadThumbnail {
+        id: ClipId,
+        upgrade_label: bool,
+    },
     SearchFullText {
         generation: u64,
         query: String,
@@ -54,6 +61,11 @@ pub enum WorkerEvent {
         text: Option<String>,
         png_bytes: Option<Vec<u8>>,
         formats: Vec<StoredFormatMeta>,
+    },
+    ThumbnailLoaded {
+        id: ClipId,
+        png_bytes: Vec<u8>,
+        upgraded_preview: Option<String>,
     },
     FullTextResults {
         generation: u64,
@@ -175,6 +187,60 @@ impl WorkerHandle {
                                 formats,
                             },
                         );
+                    }
+                    WorkerJob::LoadThumbnail { id, upgrade_label } => {
+                        let cached = store.read_thumbnail(id).ok().flatten();
+                        let (thumb_opt, upgraded_preview) = if let Some(thumb) = cached {
+                            let label = upgrade_label
+                                .then(|| {
+                                    store
+                                        .read_format_bytes(id, &FormatId::new(FormatId::PNG))
+                                        .ok()
+                                        .and_then(|b| png_dimensions(&b))
+                                        .and_then(|(w, h)| {
+                                            store.update_preview(id, &format!("{w} × {h} PNG")).ok()
+                                        })
+                                })
+                                .flatten();
+                            (Some(thumb), label)
+                        } else {
+                            let png_source = store
+                                .read_format_bytes(id, &FormatId::new(FormatId::PNG))
+                                .ok()
+                                .or_else(|| {
+                                    store
+                                        .read_format_bytes(id, &FormatId::new(FormatId::DIB))
+                                        .ok()
+                                        .and_then(|d| encode_dib_to_png(&d))
+                                });
+                            if let Some(png) = png_source {
+                                let label = upgrade_label
+                                    .then(|| {
+                                        png_dimensions(&png).and_then(|(w, h)| {
+                                            store.update_preview(id, &format!("{w} × {h} PNG")).ok()
+                                        })
+                                    })
+                                    .flatten();
+                                let generated = generate_png_thumbnail(&png, THUMBNAIL_MAX_EDGE);
+                                if let Some(ref thumb) = generated {
+                                    let _ = store.set_thumbnail(id, thumb);
+                                }
+                                (generated, label)
+                            } else {
+                                (None, None)
+                            }
+                        };
+                        if let Some(png_bytes) = thumb_opt {
+                            emit(
+                                &evt_tx,
+                                notify_hwnd,
+                                WorkerEvent::ThumbnailLoaded {
+                                    id,
+                                    png_bytes,
+                                    upgraded_preview,
+                                },
+                            );
+                        }
                     }
                     WorkerJob::SearchFullText {
                         generation,
@@ -342,6 +408,16 @@ fn load_paste_payload(
     }
 
     Ok(out)
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[0..8] != SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 #[must_use]

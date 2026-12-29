@@ -3,7 +3,7 @@ mod config;
 mod worker;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::ptr;
 
@@ -16,19 +16,19 @@ use diptych_platform_win32::{
 };
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
-    D2dResources, FilterChip, POPUP_HEIGHT, POPUP_ROW_HEIGHT, POPUP_WIDTH, PopupHit, PopupRow,
-    PopupState, PreviewContent, STORAGE_HEIGHT, STORAGE_WIDTH, StorageHit, StorageRow,
-    StorageState, ThemeMode, ThemePalette, apply_dwm_chrome, decode_png_premul_bgra,
-    popup_list_rect, render_popup, render_storage,
+    D2dResources, FilterChip, POPUP_COMPACT_WIDTH, POPUP_HEIGHT, POPUP_ROW_HEIGHT, PopupHit,
+    PopupRow, PopupState, PreviewContent, STORAGE_HEIGHT, STORAGE_WIDTH, StorageHit, StorageRow,
+    StorageState, ThemeMode, ThemePalette, apply_dwm_chrome, create_bitmap_from_png,
+    decode_png_premul_bgra, popup_list_rect, quick_slot_index_for_vk, render_popup, render_storage,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
-use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1HwndRenderTarget};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_CONTROL, MOD_NOREPEAT, VK_BACK, VK_DOWN, VK_ESCAPE, VK_OEM_3, VK_RETURN,
-    VK_SHIFT, VK_SPACE, VK_UP,
+    GetKeyState, MOD_CONTROL, MOD_NOREPEAT, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F3,
+    VK_OEM_3, VK_RETURN, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
@@ -53,6 +53,7 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 2;
 const WM_APP_SHOW_POPUP: u32 = WM_APP + 3;
 const TIMER_UNDO_FLUSH: usize = 1;
 const UNDO_GRACE_MS: i64 = 5_000;
+const MAX_CACHED_THUMBS: usize = 256;
 
 const MENU_OPEN: usize = 1001;
 const MENU_STORAGE: usize = 1002;
@@ -79,6 +80,9 @@ struct AppState {
     d2d: D2dResources,
     popup_rt: Option<ID2D1HwndRenderTarget>,
     storage_rt: Option<ID2D1HwndRenderTarget>,
+    popup_thumbs: HashMap<ClipId, ID2D1Bitmap>,
+    storage_thumbs: HashMap<ClipId, ID2D1Bitmap>,
+    thumb_inflight: HashSet<ClipId>,
     summaries: HashMap<ClipId, ClipSummary>,
     index: SearchIndex,
     fts_generation: u64,
@@ -213,7 +217,7 @@ fn main() {
         WS_POPUP,
         100,
         100,
-        POPUP_WIDTH as i32,
+        POPUP_COMPACT_WIDTH as i32,
         POPUP_HEIGHT as i32,
         WindowHandle::NULL,
     );
@@ -235,7 +239,7 @@ fn main() {
     apply_dwm_chrome(storage_hwnd.0, palette.is_dark);
 
     let popup_rt = d2d
-        .create_target(popup_hwnd.0, POPUP_WIDTH as u32, POPUP_HEIGHT as u32)
+        .create_target(popup_hwnd.0, POPUP_COMPACT_WIDTH as u32, POPUP_HEIGHT as u32)
         .ok();
     let storage_rt = d2d
         .create_target(storage_hwnd.0, STORAGE_WIDTH as u32, STORAGE_HEIGHT as u32)
@@ -275,6 +279,9 @@ fn main() {
             d2d,
             popup_rt,
             storage_rt,
+            popup_thumbs: HashMap::new(),
+            storage_thumbs: HashMap::new(),
+            thumb_inflight: HashSet::new(),
             summaries: HashMap::new(),
             index: SearchIndex::new(),
             fts_generation: 0,
@@ -442,8 +449,86 @@ fn refresh_popup_results(state: &mut AppState) {
             })
         })
         .collect();
-    state.popup.clamp_selection(visible_popup_rows(state.popup_hwnd));
+    state.popup.clamp_selection(visible_popup_rows(state));
     request_selected_preview(state);
+    queue_visible_popup_thumbs(state);
+    invalidate(state.popup_hwnd);
+}
+
+fn queue_visible_popup_thumbs(state: &mut AppState) {
+    let (w, h) = client_size(state.popup_hwnd);
+    for id in state.popup.visible_thumb_ids(w, h) {
+        if state.popup_thumbs.contains_key(&id) || state.thumb_inflight.contains(&id) {
+            continue;
+        }
+        let upgrade_label = state
+            .summaries
+            .get(&id)
+            .is_some_and(|s| is_legacy_dib_label(&s.preview));
+        state.thumb_inflight.insert(id);
+        state.worker.send(WorkerJob::LoadThumbnail { id, upgrade_label });
+    }
+}
+
+fn queue_visible_storage_thumbs(state: &mut AppState) {
+    let (w, h) = client_size(state.storage_hwnd);
+    for id in state.storage.visible_thumb_ids(w, h) {
+        if state.storage_thumbs.contains_key(&id) || state.thumb_inflight.contains(&id) {
+            continue;
+        }
+        let upgrade_label = state
+            .summaries
+            .get(&id)
+            .is_some_and(|s| is_legacy_dib_label(&s.preview));
+        state.thumb_inflight.insert(id);
+        state.worker.send(WorkerJob::LoadThumbnail { id, upgrade_label });
+    }
+}
+
+fn is_legacy_dib_label(label: &str) -> bool {
+    matches!(label.trim(), "CF_DIB" | "CF_DIBV5")
+}
+
+fn toggle_preview_pane(state: &mut AppState) {
+    state.popup.preview_open = !state.popup.preview_open;
+    let w = state.popup.desired_width() as i32;
+    let h = POPUP_HEIGHT as i32;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(
+            state.popup_hwnd.as_raw(),
+            &mut rect,
+        );
+    }
+    let (x, y) = clamp_window_to_monitor(rect.left, rect.top, w, h);
+    unsafe {
+        SetWindowPos(
+            state.popup_hwnd.as_raw(),
+            ptr::null_mut(),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE,
+        );
+    }
+    if let Some(rt) = &state.popup_rt {
+        unsafe {
+            let _ = rt.Resize(&D2D_SIZE_U {
+                width: w.max(1) as u32,
+                height: h.max(1) as u32,
+            });
+        }
+    }
+    if state.popup.preview_open {
+        state.popup.preview_clip_id = None;
+        request_selected_preview(state);
+    }
     invalidate(state.popup_hwnd);
 }
 
@@ -467,8 +552,10 @@ fn show_popup(state: &mut AppState) {
         state.last_foreground = fg;
     }
 
+    let desired_w = state.popup.desired_width() as i32;
+    let desired_h = POPUP_HEIGHT as i32;
     let (px, py) = caret_or_cursor_point();
-    let (x, y) = clamp_window_to_monitor(px, py, POPUP_WIDTH as i32, POPUP_HEIGHT as i32);
+    let (x, y) = clamp_window_to_monitor(px, py, desired_w, desired_h);
     state.popup.query.clear();
     state.popup.selected = 0;
     state.popup.scroll_offset = 0;
@@ -485,8 +572,8 @@ fn show_popup(state: &mut AppState) {
             z_order,
             x,
             y,
-            POPUP_WIDTH as i32,
-            POPUP_HEIGHT as i32,
+            desired_w,
+            desired_h,
             SWP_SHOWWINDOW,
         );
         ShowWindow(state.popup_hwnd.as_raw(), SW_SHOW);
@@ -606,6 +693,42 @@ fn handle_worker_events(state: &mut AppState) {
                 };
                 invalidate(state.popup_hwnd);
             }
+            WorkerEvent::ThumbnailLoaded {
+                id,
+                png_bytes,
+                upgraded_preview,
+            } => {
+                state.thumb_inflight.remove(&id);
+                if state.popup_thumbs.len() >= MAX_CACHED_THUMBS {
+                    state.popup_thumbs.clear();
+                }
+                if state.storage_thumbs.len() >= MAX_CACHED_THUMBS {
+                    state.storage_thumbs.clear();
+                }
+                if let Some(rt) = &state.popup_rt
+                    && let Some(bmp) = create_bitmap_from_png(rt, &png_bytes)
+                {
+                    state.popup_thumbs.insert(id, bmp);
+                }
+                if let Some(rt) = &state.storage_rt
+                    && let Some(bmp) = create_bitmap_from_png(rt, &png_bytes)
+                {
+                    state.storage_thumbs.insert(id, bmp);
+                }
+                if let Some(new_label) = upgraded_preview {
+                    if let Some(s) = state.summaries.get_mut(&id) {
+                        s.preview.clone_from(&new_label);
+                    }
+                    if let Some(r) = state.popup.rows.iter_mut().find(|r| r.id == id) {
+                        r.preview.clone_from(&new_label);
+                    }
+                    if let Some(r) = state.storage.rows.iter_mut().find(|r| r.id == id) {
+                        r.preview = new_label;
+                    }
+                }
+                invalidate(state.popup_hwnd);
+                invalidate(state.storage_hwnd);
+            }
             WorkerEvent::FullTextResults { generation, ids } => {
                 if generation != state.fts_generation {
                     continue;
@@ -652,6 +775,7 @@ fn handle_worker_events(state: &mut AppState) {
                     })
                     .collect();
                 state.storage.busy = false;
+                queue_visible_storage_thumbs(state);
                 invalidate(state.storage_hwnd);
             }
             WorkerEvent::FormatsMetaLoaded { id, formats } => {
@@ -805,9 +929,11 @@ fn client_size(hwnd: WindowHandle) -> (f32, f32) {
     ((rect.right - rect.left).max(1) as f32, (rect.bottom - rect.top).max(1) as f32)
 }
 
-fn visible_popup_rows(hwnd: WindowHandle) -> usize {
-    let (w, h) = client_size(hwnd);
-    (popup_list_rect(w, h).height() / POPUP_ROW_HEIGHT).floor().max(1.0) as usize
+fn visible_popup_rows(state: &AppState) -> usize {
+    let (w, h) = client_size(state.popup_hwnd);
+    (popup_list_rect(w, h, state.popup.preview_open).height() / POPUP_ROW_HEIGHT)
+        .floor()
+        .max(1.0) as usize
 }
 
 fn invalidate(hwnd: WindowHandle) {
@@ -955,7 +1081,15 @@ unsafe extern "system" fn popup_wnd_proc(
                 let (w, h) = client_size(state.popup_hwnd);
                 let palette = active_palette(state);
                 if let Some(rt) = &state.popup_rt {
-                    render_popup(rt, &state.d2d, palette, &state.popup, w, h);
+                    render_popup(
+                        rt,
+                        &state.d2d,
+                        palette,
+                        &state.popup,
+                        &state.popup_thumbs,
+                        w,
+                        h,
+                    );
                 }
             });
             unsafe {
@@ -976,21 +1110,37 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_KEYDOWN => {
             let vk = wparam as u16;
             let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
-            let ctrl = unsafe { GetKeyState(i32::from(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL)) } < 0;
+            let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
             with_app(|state| match vk {
                 VK_ESCAPE => hide_popup(state),
+                VK_F3 => toggle_preview_pane(state),
                 VK_UP => {
-                    state.popup.move_selection(-1, visible_popup_rows(state.popup_hwnd));
+                    let vis = visible_popup_rows(state);
+                    state.popup.move_selection(-1, vis);
                     request_selected_preview(state);
+                    queue_visible_popup_thumbs(state);
                     invalidate(state.popup_hwnd);
                 }
                 VK_DOWN => {
-                    state.popup.move_selection(1, visible_popup_rows(state.popup_hwnd));
+                    let vis = visible_popup_rows(state);
+                    state.popup.move_selection(1, vis);
                     request_selected_preview(state);
+                    queue_visible_popup_thumbs(state);
                     invalidate(state.popup_hwnd);
                 }
                 VK_RETURN => {
                     if let Some(row) = state.popup.selected_row() {
+                        state.worker.send(WorkerJob::PreparePaste {
+                            id: row.id,
+                            plain_text: shift,
+                            target_hwnd: state.last_foreground,
+                        });
+                    }
+                }
+                key if ctrl && quick_slot_index_for_vk(key).is_some() => {
+                    if let Some(slot_idx) = quick_slot_index_for_vk(key)
+                        && let Some(row) = state.popup.rows.get(slot_idx)
+                    {
                         state.worker.send(WorkerJob::PreparePaste {
                             id: row.id,
                             plain_text: shift,
@@ -1043,10 +1193,10 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) as i16) / 120;
             with_app(|state| {
-                state
-                    .popup
-                    .move_selection(-isize::from(delta), visible_popup_rows(state.popup_hwnd));
+                let vis = visible_popup_rows(state);
+                state.popup.move_selection(-isize::from(delta), vis);
                 request_selected_preview(state);
+                queue_visible_popup_thumbs(state);
                 invalidate(state.popup_hwnd);
             });
             0
@@ -1080,6 +1230,7 @@ unsafe extern "system" fn popup_wnd_proc(
                                 });
                             }
                         }
+                        PopupHit::PreviewToggle => toggle_preview_pane(state),
                         PopupHit::StorageLink => show_storage(state),
                     }
                 }
@@ -1140,7 +1291,15 @@ unsafe extern "system" fn storage_wnd_proc(
                 let (w, h) = client_size(state.storage_hwnd);
                 let palette = active_palette(state);
                 if let Some(rt) = &state.storage_rt {
-                    render_storage(rt, &state.d2d, palette, &state.storage, w, h);
+                    render_storage(
+                        rt,
+                        &state.d2d,
+                        palette,
+                        &state.storage,
+                        &state.storage_thumbs,
+                        w,
+                        h,
+                    );
                 }
             });
             unsafe {
@@ -1152,6 +1311,7 @@ unsafe extern "system" fn storage_wnd_proc(
             let delta = ((wparam >> 16) as i16) as f32 / 120.0;
             with_app(|state| {
                 state.storage.scroll_px = (state.storage.scroll_px - delta * 58.0).max(0.0);
+                queue_visible_storage_thumbs(state);
                 invalidate(state.storage_hwnd);
             });
             0
