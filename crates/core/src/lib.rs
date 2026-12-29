@@ -2,23 +2,17 @@
 
 #![forbid(unsafe_code)]
 
-/// High-level clip category used for filtering and storage summaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClipKind {
-    Text,
-    Image,
-    Video,
-    Files,
-    Mixed,
-}
+pub mod format_policy;
+pub mod hash;
+pub mod model;
 
-#[cfg(test)]
-mod tests {
-    use super::ClipKind;
-
-    #[test]
-    fn clip_kind_is_comparable() {
-        assert_eq!(ClipKind::Image, ClipKind::Image);
-        assert_ne!(ClipKind::Image, ClipKind::Text);
-    }
-}
+pub use format_policy::{
+    CapturePlan, CaptureSkipReason, FormatDecision, FormatDisposition, FormatOffer, FormatPolicy,
+    PrivacyFlags, check_capture_allowed, classify_clip, is_ephemeral_temp_path, is_video_path,
+    plan_capture_formats,
+};
+pub use hash::{hash_bytes, hash_canonical_formats};
+pub use model::{
+    BlobId, ClipId, ClipKind, ClipSummary, ContentHash, FormatId, GroupId, RawClip, RawFormat,
+    StoredCodec, format_bytes, make_preview,
+};
