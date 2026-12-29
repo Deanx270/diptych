@@ -1,0 +1,10 @@
+[package]
+name = "diptych-core"
+description = "Pure domain model, format policy, deduplication, retention, and search index for Diptych"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

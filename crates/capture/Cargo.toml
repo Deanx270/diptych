@@ -1,0 +1,10 @@
+[package]
+name = "diptych-capture"
+description = "Async capture pipeline, lossless format verification, encoding, and thumbnails for Diptych"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
