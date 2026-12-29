@@ -5,8 +5,9 @@
 # External GPL-3.0 reference clone (never commit or redistribute)
 /reference/
 
-# Local development log & agent instructions (kept local by choice)
+# Local development log, feature checklist & agent instructions (kept local by choice)
 /PROGRESS.md
+/FEATURE_CHECKLIST.md
 /AGENTS.md
 
 # Runtime databases, WAL files, external blob store, and local config
