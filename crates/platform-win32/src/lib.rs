@@ -1,6 +1,7 @@
 //! Isolated Win32 and COM integration boundary for Diptych.
 
 pub mod clipboard;
+pub mod drag;
 pub mod error;
 pub mod hotkey;
 pub mod shell_thumb;
@@ -9,8 +10,9 @@ pub mod window;
 
 pub use clipboard::{
     RegisteredFormats, flush_ole_clipboard, read_clipboard_clip, register_format,
-    write_clipboard_formats,
+    resolve_write_format_id, write_clipboard_formats,
 };
+pub use drag::{OleGuard, build_hdrop_bytes, drag_threshold, start_ole_drag};
 pub use error::Win32Error;
 pub use hotkey::{
     HotkeySpec, format_hotkey, format_modifier_prefix, parse_global_hotkey, parse_key_combo,

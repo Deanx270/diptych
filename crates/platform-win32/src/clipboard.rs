@@ -307,7 +307,7 @@ fn should_materialize(name: &str, policy: &FormatPolicy) -> bool {
         .any(|allowed| allowed.eq_ignore_ascii_case(name))
 }
 
-fn resolve_write_format_id(name: &str, registered: RegisteredFormats) -> Option<u32> {
+pub fn resolve_write_format_id(name: &str, registered: RegisteredFormats) -> Option<u32> {
     match name {
         FormatId::UNICODE_TEXT => Some(u32::from(CF_UNICODETEXT)),
         FormatId::ANSI_TEXT => Some(u32::from(CF_TEXT)),
