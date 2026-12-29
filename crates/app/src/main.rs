@@ -69,8 +69,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{AppConfig, format_excluded_apps, parse_excluded_apps};
 use crate::worker::{
-    WM_APP_WORKER_DONE, WorkerEvent, WorkerHandle, WorkerJob, cleanup_stale_drag_files,
-    now_unix_ms,
+    SpecialPasteMode, WM_APP_WORKER_DONE, WorkerEvent, WorkerHandle, WorkerJob,
+    cleanup_stale_drag_files, now_unix_ms,
 };
 
 const HOTKEY_ID: i32 = 1;
@@ -120,6 +120,10 @@ const ROW_MENU_TOGGLE_PREVIEW: usize = 2014;
 const ROW_MENU_STORAGE: usize = 2015;
 const ROW_MENU_SETTINGS: usize = 2016;
 const ROW_MENU_RENAME_GROUP: usize = 2017;
+const ROW_MENU_HTML_PLAIN: usize = 2018;
+const ROW_MENU_IMG_HTML: usize = 2019;
+const ROW_MENU_STITCH_H: usize = 2020;
+const ROW_MENU_STITCH_V: usize = 2021;
 const ROW_MENU_TRANSFORM_BASE: usize = 2100;
 const ROW_MENU_GROUP_BASE: usize = 2200;
 const ROW_MENU_BUF_SAVE_BASE: usize = 2300;
@@ -158,6 +162,7 @@ enum RowMenuAction {
     PastePlain,
     PasteFormat,
     SpecialPaste(TextTransform),
+    SpecialMode(SpecialPasteMode),
     CopyOnly,
     SaveToBuffer(usize),
     PasteFromBuffer(usize),
@@ -1898,6 +1903,31 @@ fn track_row_context_menu(
                         MF_STRING | if single { 0 } else { MF_GRAYED },
                     );
                 }
+                AppendMenuW(special, MF_SEPARATOR, 0, ptr::null());
+                add(
+                    special,
+                    ROW_MENU_HTML_PLAIN,
+                    "HTML as Plain Text",
+                    MF_STRING | if single { 0 } else { MF_GRAYED },
+                );
+                add(
+                    special,
+                    ROW_MENU_IMG_HTML,
+                    "Image as HTML <img>",
+                    MF_STRING | if single { 0 } else { MF_GRAYED },
+                );
+                add(
+                    special,
+                    ROW_MENU_STITCH_H,
+                    "Stitch Images Horizontally",
+                    MF_STRING | if count >= 2 { 0 } else { MF_GRAYED },
+                );
+                add(
+                    special,
+                    ROW_MENU_STITCH_V,
+                    "Stitch Images Vertically",
+                    MF_STRING | if count >= 2 { 0 } else { MF_GRAYED },
+                );
                 add_sub(menu, special, "Special Paste");
             }
             add(
@@ -2084,6 +2114,10 @@ fn track_row_context_menu(
             ROW_MENU_PASTE => Some(RowMenuAction::Paste),
             ROW_MENU_PASTE_PLAIN => Some(RowMenuAction::PastePlain),
             ROW_MENU_PASTE_FORMAT => Some(RowMenuAction::PasteFormat),
+            ROW_MENU_HTML_PLAIN => Some(RowMenuAction::SpecialMode(SpecialPasteMode::HtmlAsPlainText)),
+            ROW_MENU_IMG_HTML => Some(RowMenuAction::SpecialMode(SpecialPasteMode::ImageAsHtmlImg)),
+            ROW_MENU_STITCH_H => Some(RowMenuAction::SpecialMode(SpecialPasteMode::StitchHorizontal)),
+            ROW_MENU_STITCH_V => Some(RowMenuAction::SpecialMode(SpecialPasteMode::StitchVertical)),
             ROW_MENU_COPY => Some(RowMenuAction::CopyOnly),
             ROW_MENU_PIN => Some(RowMenuAction::TogglePin),
             ROW_MENU_VIEW_GROUPS => Some(RowMenuAction::ToggleGroupsBar),
@@ -2174,6 +2208,16 @@ fn execute_row_menu_action(state: &mut AppState, action: RowMenuAction, snap: &R
                 });
             }
         }
+        RowMenuAction::SpecialMode(mode) => {
+            if !snap.ids.is_empty() {
+                state.worker.send(WorkerJob::PrepareSpecialPaste {
+                    ids: snap.ids.clone(),
+                    mode,
+                    target_hwnd: state.last_foreground,
+                    update_order: state.config.update_order_on_paste,
+                });
+            }
+        }
         RowMenuAction::CopyOnly => {
             if let Some(id) = snap.primary_id {
                 state.worker.send(WorkerJob::CopyOnly { id });
@@ -2236,6 +2280,37 @@ fn execute_row_menu_action(state: &mut AppState, action: RowMenuAction, snap: &R
         RowMenuAction::TogglePreview => toggle_preview_pane(state),
         RowMenuAction::OpenStorage => show_storage(state),
         RowMenuAction::OpenSettings => open_settings(state),
+    }
+}
+
+fn track_group_pill_menu(hwnd: HWND, name: &str) -> Option<bool> {
+    // SAFETY: Standard Win32 popup menu construction and cleanup. Returns `Some(true)` to rename, `Some(false)` to delete.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        let rename_w = to_wide_null(&format!("Rename \"{name}\"..."));
+        let delete_w = to_wide_null(&format!("Delete \"{name}\""));
+        AppendMenuW(menu, MF_STRING, 1, rename_w.as_ptr());
+        AppendMenuW(menu, MF_STRING, 2, delete_w.as_ptr());
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        ) as usize;
+        DestroyMenu(menu);
+        match cmd {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
     }
 }
 
@@ -3472,9 +3547,16 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_RBUTTONUP => {
             let (x, y) = lparam_point(lparam);
             let mut snap: Option<RowMenuSnapshot> = None;
+            let mut pill_target: Option<(GroupId, String)> = None;
             with_app(|state| {
                 let (w, h) = client_size(state.popup_hwnd);
                 let hit = state.popup.hit_test(w, h, x, y);
+                if let Some(PopupHit::GroupChip(Some(gid))) = hit {
+                    let name = state.popup.group_name(gid).unwrap_or("group").to_string();
+                    pill_target = Some((gid, name));
+                    state.in_menu = true;
+                    return;
+                }
                 if let Some(PopupHit::Row(idx)) = hit {
                     let row_id = state.popup.rows.get(idx).map(|r| r.id);
                     if let Some(id) = row_id
@@ -3517,6 +3599,18 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
                 state.in_menu = true;
             });
+            if let Some((gid, name)) = pill_target {
+                let choice = track_group_pill_menu(hwnd, &name);
+                with_app(|state| {
+                    state.in_menu = false;
+                    match choice {
+                        Some(true) => open_rename_group_prompt(state, gid),
+                        Some(false) => state.worker.send(WorkerJob::DeleteGroup(gid)),
+                        None => {}
+                    }
+                });
+                return 0;
+            }
             if let Some(snapshot) = snap {
                 // Run TrackPopupMenu outside `with_app` so nested messages never re-borrow `APP`.
                 let action = track_row_context_menu(hwnd, &snapshot);

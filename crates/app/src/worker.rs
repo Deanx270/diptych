@@ -5,11 +5,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use diptych_capture::{
     THUMBNAIL_MAX_EDGE, encode_bgra_to_png, encode_dib_to_png, generate_png_thumbnail,
-    parse_hdrop_paths, prepare_clip, synthesize_dib_from_png,
+    parse_hdrop_paths, prepare_clip, stitch_pngs, synthesize_dib_from_png,
 };
 use diptych_core::{
     ClipId, ClipSummary, FormatId, FormatPolicy, GroupId, PrivacyFlags, RawClip, RetentionPolicy,
-    TextTransform, apply_text_transform, hash_bytes,
+    TextTransform, apply_text_transform, hash_bytes, html_to_plain_text, png_to_html_img_tag,
 };
 use diptych_platform_win32::{
     WindowHandle, build_hdrop_bytes, is_local_fixed_drive, shell_thumbnail_bgra,
@@ -22,6 +22,14 @@ use regex::RegexBuilder;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_APP_WORKER_DONE: u32 = WM_APP + 1;
+
+#[derive(Debug, Clone, Copy)]
+pub enum SpecialPasteMode {
+    HtmlAsPlainText,
+    ImageAsHtmlImg,
+    StitchHorizontal,
+    StitchVertical,
+}
 
 #[derive(Debug)]
 pub struct DragPayload {
@@ -109,6 +117,12 @@ pub enum WorkerJob {
     PrepareMultiPaste {
         ids: Vec<ClipId>,
         separator: String,
+        target_hwnd: WindowHandle,
+        update_order: bool,
+    },
+    PrepareSpecialPaste {
+        ids: Vec<ClipId>,
+        mode: SpecialPasteMode,
         target_hwnd: WindowHandle,
         update_order: bool,
     },
@@ -665,6 +679,25 @@ impl WorkerHandle {
                                     "Selected clips contain no text to join.".to_string(),
                                 ),
                             );
+                        }
+                    }
+                    WorkerJob::PrepareSpecialPaste {
+                        ids,
+                        mode,
+                        target_hwnd,
+                        update_order,
+                    } => {
+                        let res = prepare_special_paste(&mut store, &ids, mode, update_order);
+                        match res {
+                            Ok(formats) => emit(
+                                &evt_tx,
+                                notify_hwnd,
+                                WorkerEvent::PasteReady {
+                                    target_hwnd,
+                                    formats,
+                                },
+                            ),
+                            Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err)),
                         }
                     }
                     WorkerJob::PrepareDrag {
@@ -1235,6 +1268,83 @@ fn restore_database_in_place(
             Err(format!("Restored DB failed to open (rolled back): {err}"))
         }
     }
+}
+
+fn prepare_special_paste(
+    store: &mut ClipStore,
+    ids: &[ClipId],
+    mode: SpecialPasteMode,
+    update_order: bool,
+) -> Result<Vec<(FormatId, Vec<u8>)>, String> {
+    let encode_wide = |text: &str| -> Vec<u8> {
+        let mut wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        wide.extend_from_slice(&[0, 0]);
+        wide
+    };
+    let read_png = |id: ClipId| -> Option<Vec<u8>> {
+        store
+            .read_format_bytes(id, &FormatId::new(FormatId::PNG))
+            .ok()
+            .or_else(|| {
+                store
+                    .read_format_bytes(id, &FormatId::new(FormatId::DIB))
+                    .ok()
+                    .and_then(|d| encode_dib_to_png(&d))
+            })
+    };
+
+    let out = match mode {
+        SpecialPasteMode::HtmlAsPlainText => {
+            let id = *ids.first().ok_or("No clip selected.")?;
+            let plain = store
+                .read_format_bytes(id, &FormatId::new(FormatId::HTML))
+                .ok()
+                .map(|b| html_to_plain_text(&String::from_utf8_lossy(&b)))
+                .or_else(|| {
+                    store
+                        .read_format_bytes(id, &FormatId::new(FormatId::UNICODE_TEXT))
+                        .ok()
+                        .and_then(|b| diptych_capture::decode_utf16_le_text(&b))
+                        .map(|t| html_to_plain_text(&t))
+                })
+                .filter(|s| !s.is_empty())
+                .ok_or("Selected clip contains no HTML or text.")?;
+            vec![(FormatId::new(FormatId::UNICODE_TEXT), encode_wide(&plain))]
+        }
+        SpecialPasteMode::ImageAsHtmlImg => {
+            let id = *ids.first().ok_or("No clip selected.")?;
+            let png = read_png(id).ok_or("Selected clip is not an image.")?;
+            let tag = png_to_html_img_tag(&png);
+            vec![(FormatId::new(FormatId::UNICODE_TEXT), encode_wide(&tag))]
+        }
+        SpecialPasteMode::StitchHorizontal | SpecialPasteMode::StitchVertical => {
+            let horizontal = matches!(mode, SpecialPasteMode::StitchHorizontal);
+            let mut pngs = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(png) = read_png(*id) {
+                    pngs.push(png);
+                }
+            }
+            if pngs.len() < 2 {
+                return Err("Select at least 2 image clips to stitch.".to_string());
+            }
+            let stitched = stitch_pngs(&pngs, horizontal)
+                .ok_or("Could not stitch selected images (unsupported format or too large).")?;
+            let mut formats = vec![(FormatId::new(FormatId::PNG), stitched.clone())];
+            if let Some(dib) = synthesize_dib_from_png(&stitched) {
+                formats.push((FormatId::new(FormatId::DIB), dib));
+            }
+            formats
+        }
+    };
+
+    if update_order {
+        let now = now_unix_ms();
+        for id in ids {
+            let _ = store.touch_last_used(*id, now);
+        }
+    }
+    Ok(out)
 }
 
 fn export_clip_to_downloads(store: &ClipStore, id: ClipId) -> Result<String, String> {
