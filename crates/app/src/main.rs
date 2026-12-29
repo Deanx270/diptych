@@ -384,6 +384,7 @@ fn main() {
     );
     let init_popup = PopupState {
         lines_per_clip: config.lines_per_clip,
+        show_pasted_indicator: config.show_pasted_indicator,
         custom_compact_width: config.popup_width.map_or(0.0, |w| w as f32),
         custom_height: config.popup_height.map_or(0.0, |h| h as f32),
         ..PopupState::default()
@@ -715,10 +716,20 @@ fn refresh_popup_results(state: &mut AppState) {
                 raw_size_bytes: s.raw_size_bytes,
                 age_label: format_age(now, s.last_used_at_ms),
                 pinned: s.pinned,
+                was_pasted: s.last_used_at_ms > s.created_at_ms,
                 group_id: s.group_id,
             })
         })
         .collect();
+    if state.config.sort_ascending {
+        let first_unpinned = state
+            .popup
+            .rows
+            .iter()
+            .position(|r| !r.pinned)
+            .unwrap_or(state.popup.rows.len());
+        state.popup.rows[first_unpinned..].reverse();
+    }
     let (w, h) = client_size(state.popup_hwnd);
     state.popup.clamp_selection(w, h);
     request_selected_preview(state);
@@ -1605,6 +1616,8 @@ fn handle_worker_events(state: &mut AppState) {
             WorkerEvent::PreviewLoaded {
                 id,
                 text,
+                html,
+                rtf,
                 png_bytes,
                 formats,
             } => {
@@ -1615,19 +1628,13 @@ fn handle_worker_events(state: &mut AppState) {
                     .iter()
                     .map(|f| format!("{} ({})", f.format.as_str(), format_bytes(f.stored_size_bytes)))
                     .collect();
-                state.popup.preview = if let Some(png) = png_bytes
-                    && let Some((w, h, _)) = decode_png_premul_bgra(&png)
-                {
-                    PreviewContent::ImageMeta {
-                        width: w,
-                        height: h,
-                        png_bytes: png,
-                    }
-                } else if let Some(t) = text {
-                    PreviewContent::Text(t)
-                } else {
-                    PreviewContent::Note("No inline preview available.".to_string())
-                };
+                state.popup.preview_text_raw = text;
+                state.popup.preview_html = html;
+                state.popup.preview_rtf = rtf;
+                state.popup.preview_png = png_bytes.and_then(|png| {
+                    decode_png_premul_bgra(&png).map(|(w, h, _)| (w, h, png))
+                });
+                state.popup.apply_preview_mode();
                 invalidate(state.popup_hwnd);
             }
             WorkerEvent::ThumbnailLoaded {
@@ -1691,6 +1698,7 @@ fn handle_worker_events(state: &mut AppState) {
                             raw_size_bytes: s.raw_size_bytes,
                             age_label: format_age(now, s.last_used_at_ms),
                             pinned: s.pinned,
+                            was_pasted: s.last_used_at_ms > s.created_at_ms,
                             group_id: s.group_id,
                         })
                     })
@@ -1730,6 +1738,7 @@ fn handle_worker_events(state: &mut AppState) {
                             raw_size_bytes: s.raw_size_bytes,
                             age_label: format_age(now, s.last_used_at_ms),
                             pinned: s.pinned,
+                            was_pasted: s.last_used_at_ms > s.created_at_ms,
                             group_id: s.group_id,
                         })
                     })
@@ -3294,6 +3303,7 @@ unsafe extern "system" fn popup_wnd_proc(
                             | PopupHit::ScrollbarTrack
                             | PopupHit::PasteButton
                             | PopupHit::PreviewToggle
+                            | PopupHit::PreviewMode(_)
                             | PopupHit::StorageLink,
                         ) => IDC_HAND,
                         None if is_popup_header_drag(w, x, y) => IDC_SIZEALL,
@@ -3655,6 +3665,11 @@ unsafe extern "system" fn popup_wnd_proc(
                             }
                         }
                         PopupHit::PreviewToggle => toggle_preview_pane(state),
+                        PopupHit::PreviewMode(mode) => {
+                            state.popup.preview_mode = mode;
+                            state.popup.apply_preview_mode();
+                            invalidate(state.popup_hwnd);
+                        }
                         PopupHit::StorageLink => show_storage(state),
                     }
                 } else if is_popup_header_drag(w, x, y) {

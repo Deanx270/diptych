@@ -122,6 +122,8 @@ pub struct AppConfig {
     pub ignore_debounce_ms: u64,
     pub popup_opacity_pct: u8,
     pub lines_per_clip: u8,
+    pub sort_ascending: bool,
+    pub show_pasted_indicator: bool,
 }
 
 impl Default for AppConfig {
@@ -155,6 +157,8 @@ impl Default for AppConfig {
             ignore_debounce_ms: 0,
             popup_opacity_pct: 100,
             lines_per_clip: 2,
+            sort_ascending: false,
+            show_pasted_indicator: false,
         }
     }
 }

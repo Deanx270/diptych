@@ -186,6 +186,8 @@ pub enum WorkerEvent {
     PreviewLoaded {
         id: ClipId,
         text: Option<String>,
+        html: Option<String>,
+        rtf: Option<String>,
         png_bytes: Option<Vec<u8>>,
         formats: Vec<StoredFormatMeta>,
     },
@@ -409,6 +411,14 @@ impl WorkerHandle {
                             .read_format_bytes(id, &FormatId::new(FormatId::UNICODE_TEXT))
                             .ok()
                             .and_then(|b| diptych_capture::decode_utf16_le_text(&b));
+                        let html = store
+                            .read_format_bytes(id, &FormatId::new(FormatId::HTML))
+                            .ok()
+                            .map(|b| String::from_utf8_lossy(&b).into_owned());
+                        let rtf = store
+                            .read_format_bytes(id, &FormatId::new(FormatId::RTF))
+                            .ok()
+                            .map(|b| String::from_utf8_lossy(&b).into_owned());
                         let png_bytes = store
                             .read_thumbnail(id)
                             .ok()
@@ -420,6 +430,8 @@ impl WorkerHandle {
                             WorkerEvent::PreviewLoaded {
                                 id,
                                 text,
+                                html,
+                                rtf,
                                 png_bytes,
                                 formats,
                             },
