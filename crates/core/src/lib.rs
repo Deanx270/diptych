@@ -5,6 +5,7 @@
 pub mod format_policy;
 pub mod hash;
 pub mod model;
+pub mod retention;
 
 pub use format_policy::{
     CapturePlan, CaptureSkipReason, FormatDecision, FormatDisposition, FormatOffer, FormatPolicy,
@@ -15,4 +16,8 @@ pub use hash::{hash_bytes, hash_canonical_formats};
 pub use model::{
     BlobId, ClipId, ClipKind, ClipSummary, ContentHash, FormatId, GroupId, RawClip, RawFormat,
     StoredCodec, format_bytes, make_preview,
+};
+pub use retention::{
+    PendingDeleteBatch, RetentionCandidate, RetentionPlan, RetentionPolicy, UndoQueue, chunk_ids,
+    plan_retention,
 };
