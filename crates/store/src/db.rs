@@ -422,6 +422,65 @@ impl ClipStore {
         Ok(Some(decode_payload(&bytes, codec)?))
     }
 
+    pub fn set_thumbnail(&mut self, clip_id: ClipId, png_bytes: &[u8]) -> Result<BlobId, StoreError> {
+        let hash = hash_bytes(png_bytes);
+        let size = png_bytes.len() as u64;
+        let ext_path = if size > self.options.external_blob_threshold_bytes {
+            Some(self.blobs.write_bytes(hash, png_bytes, StoredCodec::Raw)?)
+        } else {
+            None
+        };
+        let tx = self.conn.transaction()?;
+        let blob_id = upsert_blob(
+            &tx,
+            hash,
+            size,
+            StoredCodec::Raw,
+            ext_path.as_deref(),
+            if ext_path.is_none() {
+                Some(png_bytes)
+            } else {
+                None
+            },
+        )?;
+        let updated = tx.execute(
+            "UPDATE clips SET thumb_id = ?1 WHERE id = ?2",
+            params![blob_id, clip_id.0],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::ClipNotFound(clip_id.0));
+        }
+        tx.commit()?;
+        Ok(BlobId(blob_id))
+    }
+
+    pub fn update_preview(&mut self, clip_id: ClipId, new_preview: &str) -> Result<String, StoreError> {
+        let preview = make_preview(new_preview, PREVIEW_MAX_CHARS);
+        let tx = self.conn.transaction()?;
+        let old_preview: Option<String> = tx
+            .query_row("SELECT preview FROM clips WHERE id = ?1", [clip_id.0], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(old) = old_preview else {
+            return Err(StoreError::ClipNotFound(clip_id.0));
+        };
+        tx.execute(
+            "INSERT INTO clips_fts(clips_fts, rowid, preview) VALUES('delete', ?1, ?2)",
+            params![clip_id.0, old],
+        )?;
+        tx.execute(
+            "UPDATE clips SET preview = ?1 WHERE id = ?2",
+            params![preview, clip_id.0],
+        )?;
+        tx.execute(
+            "INSERT INTO clips_fts(rowid, preview) VALUES(?1, ?2)",
+            params![clip_id.0, preview],
+        )?;
+        tx.commit()?;
+        Ok(preview)
+    }
+
     pub fn set_pinned(&mut self, clip_id: ClipId, pinned: bool) -> Result<bool, StoreError> {
         let updated = self.conn.execute(
             "UPDATE clips SET pinned = ?1 WHERE id = ?2",
@@ -885,5 +944,25 @@ mod tests {
         assert_eq!(del.deleted_clips, 1);
         assert_eq!(store.storage_summary().unwrap().clip_count, 2);
         store.checkpoint_and_vacuum().unwrap();
+    }
+
+    #[test]
+    fn updates_thumbnail_and_preview_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ClipStore::open(dir.path().join("diptych.db"), StoreOptions::default()).unwrap();
+        let id = match store.insert_clip(text_clip("CF_DIB", 10, false)).unwrap() {
+            InsertOutcome::Inserted(id) => id,
+            _ => unreachable!(),
+        };
+
+        store.set_thumbnail(id, b"tiny-thumb").unwrap();
+        assert_eq!(
+            store.read_thumbnail(id).unwrap().as_deref(),
+            Some(b"tiny-thumb".as_slice())
+        );
+
+        let updated = store.update_preview(id, "1280 × 720 PNG").unwrap();
+        assert_eq!(updated, "1280 × 720 PNG");
+        assert_eq!(store.list_summaries(1).unwrap()[0].preview, "1280 × 720 PNG");
     }
 }
