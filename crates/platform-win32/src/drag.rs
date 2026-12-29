@@ -3,7 +3,7 @@ use std::ptr;
 
 use windows::Win32::Foundation::{
     DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
-    DV_E_DVASPECT, DV_E_FORMATETC, DV_E_TYMED, E_INVALIDARG, E_NOTIMPL, GlobalFree, HGLOBAL,
+    DV_E_DVASPECT, DV_E_FORMATETC, DV_E_TYMED, E_INVALIDARG, E_NOTIMPL, GlobalFree, HGLOBAL, HWND,
     OLE_E_ADVISENOTSUPPORTED, S_OK,
 };
 use windows::Win32::System::Com::{
@@ -16,11 +16,14 @@ use windows::Win32::System::Ole::{
     OleUninitialize,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Shell::SHCreateStdEnumFmtEtc;
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, SHCreateStdEnumFmtEtc,
+};
 use windows::core::{BOOL, HRESULT, Ref, Result as WinResult, implement};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
 
 use crate::error::Win32Error;
+use crate::window::WindowHandle;
 
 #[derive(Debug)]
 pub struct OleGuard;
@@ -246,6 +249,50 @@ impl IDropSource_Impl for ClipDropSource_Impl {
     fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
         DRAGDROP_S_USEDEFAULTCURSORS
     }
+}
+
+/// Enables `WM_DROPFILES` acceptance on `hwnd` so Explorer files can be dropped in.
+pub fn accept_file_drops(hwnd: WindowHandle) {
+    // SAFETY: Registers an owned window handle to accept Shell file drops.
+    unsafe {
+        DragAcceptFiles(HWND(hwnd.as_raw()), true);
+    }
+}
+
+struct DropFinishGuard(HDROP);
+
+impl Drop for DropFinishGuard {
+    fn drop(&mut self) {
+        // SAFETY: Matches the `HDROP` handle delivered via `WM_DROPFILES`.
+        unsafe {
+            DragFinish(self.0);
+        }
+    }
+}
+
+/// Extracts all dropped file paths from a `WM_DROPFILES` `wParam` handle and calls `DragFinish`.
+#[must_use]
+pub fn extract_dropped_files(hdrop_raw: *mut core::ffi::c_void) -> Vec<String> {
+    if hdrop_raw.is_null() {
+        return Vec::new();
+    }
+    let hdrop = HDROP(hdrop_raw);
+    let _guard = DropFinishGuard(hdrop);
+    // SAFETY: Valid `HDROP` handle guaranteed until `_guard` drops.
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    let mut out = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let len = unsafe { DragQueryFileW(hdrop, idx, None) } as usize;
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; len + 1];
+        let written = unsafe { DragQueryFileW(hdrop, idx, Some(&mut buf)) } as usize;
+        if written > 0 {
+            out.push(String::from_utf16_lossy(&buf[..written]));
+        }
+    }
+    out
 }
 
 /// Runs a modal OLE drag-and-drop operation offering `formats` as `DROPEFFECT_COPY`.
