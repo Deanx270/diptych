@@ -1,8 +1,15 @@
 //! Native Win32 + Direct2D/DirectWrite UI layer for Diptych.
 
+pub mod d2d;
+pub mod render;
 pub mod state;
 pub mod theme;
 
+pub use d2d::{
+    D2dResources, TextAlign, TextStyle, apply_dwm_chrome, create_bitmap_from_png,
+    decode_png_premul_bgra,
+};
+pub use render::{render_popup, render_storage};
 pub use state::{
     FilterChip, POPUP_FOOTER_HEIGHT, POPUP_HEADER_HEIGHT, POPUP_HEIGHT, POPUP_ROW_HEIGHT,
     POPUP_WIDTH, PopupHit, PopupRow, PopupState, PreviewContent, RectF, STORAGE_EXPANDED_EXTRA,
