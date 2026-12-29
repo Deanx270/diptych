@@ -1,0 +1,67 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify tag matches workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          $cargo = Get-Content -Raw Cargo.toml
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Workspace version not found in Cargo.toml"
+          }
+          $ver = $Matches[1]
+          if ($tag -ne $ver) {
+            throw "Tag version ($tag) does not match Cargo.toml version ($ver)"
+          }
+
+      - run: cargo test --workspace
+      - run: cargo build --release -p diptych-app
+
+      - name: Package portable zip and checksum
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -notlike 'v*') { $tag = "dev" }
+          $stage = "dist\diptych-$tag-x86_64-pc-windows-msvc"
+          $zip = "dist\diptych-$tag-x86_64-pc-windows-msvc.zip"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target\release\diptych.exe, README.md, LICENSE $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $(Split-Path -Leaf $zip)" | Set-Content -Path "$zip.sha256" -Encoding ascii
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: diptych-windows-x64
+          path: dist\*.zip*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release create $tag `
+            "dist\diptych-$tag-x86_64-pc-windows-msvc.zip" `
+            "dist\diptych-$tag-x86_64-pc-windows-msvc.zip.sha256" `
+            --title "Diptych $tag" `
+            --generate-notes
