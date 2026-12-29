@@ -29,8 +29,9 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetCursorPos, GetGUIThreadInfo, GetWindowThreadProcessId, HICON,
-    SetForegroundWindow,
+    GUITHREADINFO, GWL_EXSTYLE, GetCursorPos, GetGUIThreadInfo, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HICON, LWA_ALPHA, RegisterWindowMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED,
 };
 
 use crate::error::Win32Error;
@@ -360,6 +361,34 @@ pub fn remove_clipboard_listener(hwnd: WindowHandle) {
     unsafe {
         RemoveClipboardFormatListener(hwnd.as_raw());
     }
+}
+
+/// Applies layered window opacity (`60..=100` percent) to `hwnd` without extra GPU surfaces.
+pub fn set_window_opacity(hwnd: WindowHandle, opacity_pct: u8) {
+    let clamped = opacity_pct.clamp(60, 100);
+    // SAFETY: Standard extended-style update on an owned window handle.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd.as_raw(), GWL_EXSTYLE);
+        if clamped >= 100 {
+            if (ex & WS_EX_LAYERED as isize) != 0 {
+                SetWindowLongPtrW(hwnd.as_raw(), GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+            }
+        } else {
+            if (ex & WS_EX_LAYERED as isize) == 0 {
+                SetWindowLongPtrW(hwnd.as_raw(), GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+            }
+            let alpha = ((u32::from(clamped) * 255) / 100).min(255) as u8;
+            SetLayeredWindowAttributes(hwnd.as_raw(), 0, alpha, LWA_ALPHA);
+        }
+    }
+}
+
+/// Registers the shell broadcast sent when `explorer.exe` restarts so tray icons can recover.
+#[must_use]
+pub fn register_taskbar_created_msg() -> u32 {
+    let wide = to_wide_null("TaskbarCreated");
+    // SAFETY: Static NUL-terminated string valid for the call duration.
+    unsafe { RegisterWindowMessageW(wide.as_ptr()) }
 }
 
 pub fn restore_foreground(hwnd: WindowHandle) -> bool {
