@@ -179,39 +179,43 @@ pub fn html_to_plain_text(html: &str) -> String {
     while let Some(idx) = rest.find('<') {
         no_blocks.push_str(&rest[..idx]);
         let after = &rest[idx..];
-        let lower = after.to_ascii_lowercase();
-        if lower.starts_with("<!--")
+        if starts_with_ignore_ascii_case(after, "<!--")
             && let Some(end) = after.find("-->")
         {
             rest = &after[end + 3..];
             continue;
         }
-        if lower.starts_with("<script")
-            && let Some(end) = lower.find("</script>")
+        if starts_with_ignore_ascii_case(after, "<script")
+            && let Some(end) = find_ignore_ascii_case(after, "</script>")
         {
             rest = &after[end + 9..];
             continue;
         }
-        if lower.starts_with("<style")
-            && let Some(end) = lower.find("</style>")
+        if starts_with_ignore_ascii_case(after, "<style")
+            && let Some(end) = find_ignore_ascii_case(after, "</style>")
         {
             rest = &after[end + 8..];
             continue;
         }
-        if lower.starts_with("<head")
-            && let Some(end) = lower.find("</head>")
+        if starts_with_ignore_ascii_case(after, "<head")
+            && let Some(end) = find_ignore_ascii_case(after, "</head>")
         {
             rest = &after[end + 7..];
             continue;
         }
         if let Some(end) = after.find('>') {
-            let tag = &lower[1..end];
+            let tag = &after[1..end];
             let name = tag
                 .trim_start_matches('/')
                 .split_whitespace()
                 .next()
                 .unwrap_or("");
-            if matches!(name, "br" | "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4") {
+            if [
+                "br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4",
+            ]
+            .iter()
+            .any(|t| name.eq_ignore_ascii_case(t))
+            {
                 no_blocks.push('\n');
             }
             rest = &after[end + 1..];
@@ -228,6 +232,22 @@ pub fn html_to_plain_text(html: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\r\n")
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return None;
+    }
+    (0..=hb.len() - nb.len()).find(|&i| hb[i..i + nb.len()].eq_ignore_ascii_case(nb))
 }
 
 fn extract_html_fragment(raw: &str) -> Option<&str> {
