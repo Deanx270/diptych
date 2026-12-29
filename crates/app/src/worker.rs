@@ -75,6 +75,13 @@ pub enum WorkerJob {
         target_hwnd: WindowHandle,
         update_order: bool,
     },
+    CopyOnly {
+        id: ClipId,
+    },
+    LoadCompare {
+        left: ClipId,
+        right: ClipId,
+    },
     PrepareMultiPaste {
         ids: Vec<ClipId>,
         separator: String,
@@ -157,6 +164,15 @@ pub enum WorkerEvent {
     PasteReady {
         target_hwnd: WindowHandle,
         formats: Vec<(FormatId, Vec<u8>)>,
+    },
+    CopyReady {
+        formats: Vec<(FormatId, Vec<u8>)>,
+    },
+    CompareLoaded {
+        left_id: ClipId,
+        right_id: ClipId,
+        left_text: String,
+        right_text: String,
     },
     DeleteComplete {
         report: DeleteReport,
@@ -483,6 +499,34 @@ impl WorkerHandle {
                         }
                         Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
                     },
+                    WorkerJob::CopyOnly { id } => {
+                        match load_paste_payload(&store, id, false, None) {
+                            Ok(formats) if !formats.is_empty() => {
+                                emit(&evt_tx, notify_hwnd, WorkerEvent::CopyReady { formats });
+                            }
+                            Ok(_) => {}
+                            Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err)),
+                        }
+                    }
+                    WorkerJob::LoadCompare { left, right } => {
+                        let read_txt = |id: ClipId| -> String {
+                            store
+                                .read_format_bytes(id, &FormatId::new(FormatId::UNICODE_TEXT))
+                                .ok()
+                                .and_then(|b| diptych_capture::decode_utf16_le_text(&b))
+                                .unwrap_or_default()
+                        };
+                        emit(
+                            &evt_tx,
+                            notify_hwnd,
+                            WorkerEvent::CompareLoaded {
+                                left_id: left,
+                                right_id: right,
+                                left_text: read_txt(left),
+                                right_text: read_txt(right),
+                            },
+                        );
+                    }
                     WorkerJob::PreparePaste {
                         id,
                         plain_text,

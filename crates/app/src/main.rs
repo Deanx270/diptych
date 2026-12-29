@@ -18,13 +18,14 @@ use diptych_platform_win32::{
 };
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
-    D2dResources, FilterChip, GroupPrompt, POPUP_COMPACT_WIDTH, POPUP_HEIGHT, PROPERTIES_HEIGHT,
-    PROPERTIES_WIDTH, PopupGroup, PopupHit, PopupRow, PopupState, PreviewContent, PropertiesHit,
-    PropertiesState, SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT, STORAGE_WIDTH, SettingsHit,
-    SettingsState, StorageHit, StorageRow, StorageSortChoice, StorageState, ThemeMode,
-    ThemePalette, apply_dwm_chrome, create_bitmap_from_png, decode_png_premul_bgra,
-    is_popup_header_drag, quick_slot_index_for_vk, render_popup, render_properties,
-    render_settings, render_storage,
+    COMPARE_HEIGHT, COMPARE_LINE_HEIGHT, COMPARE_WIDTH, CompareState, D2dResources, FilterChip,
+    GroupPrompt, POPUP_COMPACT_WIDTH, POPUP_HEIGHT, PROPERTIES_HEIGHT, PROPERTIES_WIDTH,
+    PopupGroup, PopupHit, PopupRow, PopupState, PreviewContent, PropertiesHit, PropertiesState,
+    SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT, STORAGE_WIDTH, SettingsHit, SettingsState,
+    StorageHit, StorageRow, StorageSortChoice, StorageState, ThemeMode, ThemePalette,
+    apply_dwm_chrome, compute_line_diff, create_bitmap_from_png, decode_png_premul_bgra,
+    is_popup_header_drag, quick_slot_index_for_vk, render_compare, render_popup,
+    render_properties, render_settings, render_storage,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1HwndRenderTarget};
@@ -100,12 +101,14 @@ struct AppState {
     storage_hwnd: WindowHandle,
     settings_hwnd: WindowHandle,
     props_hwnd: WindowHandle,
+    compare_hwnd: WindowHandle,
     last_foreground: WindowHandle,
     d2d: D2dResources,
     popup_rt: Option<ID2D1HwndRenderTarget>,
     storage_rt: Option<ID2D1HwndRenderTarget>,
     settings_rt: Option<ID2D1HwndRenderTarget>,
     props_rt: Option<ID2D1HwndRenderTarget>,
+    compare_rt: Option<ID2D1HwndRenderTarget>,
     popup_thumbs: HashMap<ClipId, ID2D1Bitmap>,
     storage_thumbs: HashMap<ClipId, ID2D1Bitmap>,
     thumb_inflight: HashSet<ClipId>,
@@ -117,6 +120,7 @@ struct AppState {
     storage: StorageState,
     settings: SettingsState,
     props: PropertiesState,
+    compare: CompareState,
     undo: UndoQueue,
     worker: WorkerHandle,
     tray: Option<TrayIcon>,
@@ -232,11 +236,13 @@ fn main() {
     let storage_class = to_wide_null("DiptychStorageWnd");
     let settings_class = to_wide_null("DiptychSettingsWnd");
     let props_class = to_wide_null("DiptychPropsWnd");
+    let compare_class = to_wide_null("DiptychCompareWnd");
     register_class(&msg_class, msg_wnd_proc, 0);
     register_class(&popup_class, popup_wnd_proc, CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS);
     register_class(&storage_class, storage_wnd_proc, CS_HREDRAW | CS_VREDRAW);
     register_class(&settings_class, settings_wnd_proc, CS_HREDRAW | CS_VREDRAW);
     register_class(&props_class, props_wnd_proc, CS_HREDRAW | CS_VREDRAW);
+    register_class(&compare_class, compare_wnd_proc, CS_HREDRAW | CS_VREDRAW);
 
     let msg_hwnd = create_window(
         0,
@@ -293,6 +299,17 @@ fn main() {
         PROPERTIES_HEIGHT as i32 + 39,
         WindowHandle::NULL,
     );
+    let compare_hwnd = create_window(
+        0,
+        &compare_class,
+        "Diptych — Compare Clips",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        COMPARE_WIDTH as i32 + 16,
+        COMPARE_HEIGHT as i32 + 39,
+        WindowHandle::NULL,
+    );
 
     let theme_mode: ThemeMode = config.theme.into();
     let palette = ThemePalette::resolve(theme_mode, is_system_dark_mode());
@@ -300,6 +317,7 @@ fn main() {
     apply_dwm_chrome(storage_hwnd.0, palette.is_dark);
     apply_dwm_chrome(settings_hwnd.0, palette.is_dark);
     apply_dwm_chrome(props_hwnd.0, palette.is_dark);
+    apply_dwm_chrome(compare_hwnd.0, palette.is_dark);
 
     let popup_rt = d2d
         .create_target(popup_hwnd.0, POPUP_COMPACT_WIDTH as u32, POPUP_HEIGHT as u32)
@@ -312,6 +330,9 @@ fn main() {
         .ok();
     let props_rt = d2d
         .create_target(props_hwnd.0, PROPERTIES_WIDTH as u32, PROPERTIES_HEIGHT as u32)
+        .ok();
+    let compare_rt = d2d
+        .create_target(compare_hwnd.0, COMPARE_WIDTH as u32, COMPARE_HEIGHT as u32)
         .ok();
 
     let _ = add_clipboard_listener(msg_hwnd);
@@ -340,12 +361,14 @@ fn main() {
             storage_hwnd,
             settings_hwnd,
             props_hwnd,
+            compare_hwnd,
             last_foreground: WindowHandle::NULL,
             d2d,
             popup_rt,
             storage_rt,
             settings_rt,
             props_rt,
+            compare_rt,
             popup_thumbs: HashMap::new(),
             storage_thumbs: HashMap::new(),
             thumb_inflight: HashSet::new(),
@@ -357,6 +380,7 @@ fn main() {
             storage: StorageState::default(),
             settings: SettingsState::default(),
             props: PropertiesState::default(),
+            compare: CompareState::default(),
             undo: UndoQueue::new(UNDO_GRACE_MS),
             worker,
             tray,
@@ -749,19 +773,34 @@ fn save_settings(state: &mut AppState) {
 }
 
 fn delete_selected_popup_clip(state: &mut AppState) {
-    let Some(row) = state.popup.selected_row().cloned() else {
+    let ids = state.popup.selected_ids();
+    if ids.is_empty() {
         return;
-    };
-    let ids = vec![row.id];
+    }
+    let total_bytes: u64 = state
+        .popup
+        .rows
+        .iter()
+        .filter(|r| ids.contains(&r.id))
+        .map(|r| r.size_bytes)
+        .sum();
+    let count = ids.len();
     state.index.remove_ids(&ids);
-    state.summaries.remove(&row.id);
-    state.storage.rows.retain(|r| r.id != row.id);
-    state.storage.selected.remove(&row.id);
-    state.undo.push(ids, row.size_bytes, now_unix_ms());
-    state.storage.undo_count += 1;
-    state.storage.undo_bytes += row.size_bytes;
+    for id in &ids {
+        state.summaries.remove(id);
+        state.storage.selected.remove(id);
+    }
+    state.storage.rows.retain(|r| !ids.contains(&r.id));
+    state.popup.clear_multi_select();
+    state.undo.push(ids, total_bytes, now_unix_ms());
+    state.storage.undo_count += count;
+    state.storage.undo_bytes += total_bytes;
     refresh_popup_results(state);
-    state.popup.status_hint = Some("Deleted — Ctrl+Z to undo".to_string());
+    state.popup.status_hint = Some(if count == 1 {
+        "Deleted — Ctrl+Z to undo".to_string()
+    } else {
+        format!("Deleted {count} clips — Ctrl+Z to undo")
+    });
     unsafe {
         SetTimer(
             state.msg_hwnd.as_raw(),
@@ -823,6 +862,7 @@ fn show_popup(state: &mut AppState, mode: PopupAnchorMode) {
         && fg != state.storage_hwnd
         && fg != state.settings_hwnd
         && fg != state.props_hwnd
+        && fg != state.compare_hwnd
     {
         state.last_foreground = fg;
     }
@@ -1488,6 +1528,32 @@ fn handle_worker_events(state: &mut AppState) {
                 let _ = write_clipboard_formats(state.msg_hwnd, state.registered, &formats);
                 send_paste_for_target(state, target_hwnd);
             }
+            WorkerEvent::CopyReady { formats } => {
+                let _ = write_clipboard_formats(state.msg_hwnd, state.registered, &formats);
+                state.popup.status_hint = Some("Copied to clipboard".to_string());
+                invalidate(state.popup_hwnd);
+            }
+            WorkerEvent::CompareLoaded {
+                left_id,
+                right_id,
+                left_text,
+                right_text,
+            } => {
+                let (lines, added, removed) = compute_line_diff(&left_text, &right_text);
+                state.compare = CompareState {
+                    left_label: format!("#{}", left_id.0),
+                    right_label: format!("#{}", right_id.0),
+                    lines,
+                    added,
+                    removed,
+                    scroll_px: 0.0,
+                };
+                unsafe {
+                    ShowWindow(state.compare_hwnd.as_raw(), SW_SHOW);
+                    SetForegroundWindow(state.compare_hwnd.as_raw());
+                }
+                invalidate(state.compare_hwnd);
+            }
             WorkerEvent::DeleteComplete { report, summary } => {
                 state.storage.busy = false;
                 state.storage.sqlite_bytes = summary.sqlite_bytes;
@@ -1599,10 +1665,12 @@ fn apply_theme_change(state: &AppState) {
     apply_dwm_chrome(state.storage_hwnd.0, dark);
     apply_dwm_chrome(state.settings_hwnd.0, dark);
     apply_dwm_chrome(state.props_hwnd.0, dark);
+    apply_dwm_chrome(state.compare_hwnd.0, dark);
     invalidate(state.popup_hwnd);
     invalidate(state.storage_hwnd);
     invalidate(state.settings_hwnd);
     invalidate(state.props_hwnd);
+    invalidate(state.compare_hwnd);
 }
 
 fn client_size(hwnd: WindowHandle) -> (f32, f32) {
@@ -1849,6 +1917,22 @@ unsafe extern "system" fn popup_wnd_proc(
                 with_app(open_properties_for_selected);
                 return 0;
             }
+            if vk == u16::from(b'D') {
+                with_app(|state| {
+                    let ids = state.popup.selected_ids();
+                    if ids.len() >= 2 {
+                        state.worker.send(WorkerJob::LoadCompare {
+                            left: ids[0],
+                            right: ids[1],
+                        });
+                    } else {
+                        state.popup.status_hint =
+                            Some("Select 2 clips (Shift+Click / Ctrl+Click), then Alt+D".to_string());
+                        invalidate(state.popup_hwnd);
+                    }
+                });
+                return 0;
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_KEYDOWN => {
@@ -1928,6 +2012,15 @@ unsafe extern "system" fn popup_wnd_proc(
                     invalidate(state.popup_hwnd);
                 }
                 key if ctrl && key == u16::from(b'P') => toggle_selected_pin(state),
+                key if ctrl && key == u16::from(b'A') && state.popup.query.is_empty() => {
+                    state.popup.select_all();
+                    invalidate(state.popup_hwnd);
+                }
+                key if ctrl && key == u16::from(b'C') => {
+                    if let Some(row) = state.popup.selected_row() {
+                        state.worker.send(WorkerJob::CopyOnly { id: row.id });
+                    }
+                }
                 key if ctrl && key == u16::from(b'S') => {
                     if let Some(id) = state.popup.selected_row().map(|r| r.id) {
                         state.worker.send(WorkerJob::ExportClip(id));
@@ -2309,12 +2402,16 @@ unsafe extern "system" fn popup_wnd_proc(
                         }
                         PopupHit::Row(idx) => {
                             let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
+                            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
                             state.popup.search_focused = true;
-                            if ctrl {
+                            if shift {
+                                state.popup.select_range_to(idx);
+                            } else if ctrl {
                                 state.popup.toggle_multi_select(idx);
                             } else {
                                 state.popup.clear_multi_select();
                                 state.popup.selected = idx;
+                                state.popup.selection_anchor = Some(idx);
                             }
                             request_selected_preview(state);
                             invalidate(state.popup_hwnd);
@@ -2630,7 +2727,12 @@ unsafe extern "system" fn storage_wnd_proc(
                             }
                         }
                         StorageHit::Checkbox(id) => {
-                            state.storage.toggle_select(id);
+                            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
+                            if shift {
+                                state.storage.select_range_to(id);
+                            } else {
+                                state.storage.toggle_select(id);
+                            }
                         }
                         StorageHit::InspectFormats(id) => {
                             if state.storage.expanded == Some(id) {
@@ -3084,6 +3186,64 @@ unsafe extern "system" fn props_wnd_proc(
                 state.props.hovered = None;
                 sync_caret_timer(state);
             });
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn compare_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            let (w, h) = client_size(WindowHandle::from_raw(hwnd));
+            with_app(|state| {
+                if let Some(rt) = &state.compare_rt {
+                    unsafe {
+                        let _ = rt.Resize(&D2D_SIZE_U {
+                            width: w as u32,
+                            height: h as u32,
+                        });
+                    }
+                }
+            });
+            0
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe { BeginPaint(hwnd, &mut ps) };
+            with_app(|state| {
+                let (w, h) = client_size(state.compare_hwnd);
+                let palette = active_palette(state);
+                if let Some(rt) = &state.compare_rt {
+                    render_compare(rt, &state.d2d, palette, &state.compare, w, h);
+                }
+            });
+            unsafe { EndPaint(hwnd, &ps) };
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as i16) as f32 / 120.0;
+            with_app(|state| {
+                let (_, h) = client_size(state.compare_hwnd);
+                let visible_h = (h - 46.0).max(COMPARE_LINE_HEIGHT);
+                let max_px = (state.compare.lines.len() as f32 * COMPARE_LINE_HEIGHT - visible_h)
+                    .max(0.0);
+                state.compare.scroll_px = (state.compare.scroll_px - delta * 60.0).clamp(0.0, max_px);
+                invalidate(state.compare_hwnd);
+            });
+            0
+        }
+        WM_KEYDOWN if wparam as u16 == VK_ESCAPE => {
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            0
+        }
+        WM_CLOSE => {
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             0
         }
