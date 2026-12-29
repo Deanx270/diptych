@@ -11,15 +11,16 @@ use crate::d2d::{
     draw_text, fill_rect, fill_round, measure_text_width, pop_clip, push_clip, stroke_round,
 };
 use crate::state::{
-    FilterChip, POPUP_FOOTER_HEIGHT, POPUP_HEADER_HEIGHT, POPUP_SLOT_GUTTER, POPUP_TEXT_ROW_DOUBLE,
-    PopupHit, PopupState, PreviewContent, RectF, SETTINGS_FOOTER_HEIGHT, SETTINGS_HEADER_HEIGHT,
-    STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT, STORAGE_FOOTER_HEIGHT, STORAGE_ROW_HEIGHT,
-    STORAGE_SUMMARY_HEIGHT, SettingsHit, SettingsState, StorageChip, StorageHit, StorageState,
-    popup_chip_rects, popup_list_rect, popup_paste_button_rect, popup_preview_rect,
-    popup_preview_toggle_rect, popup_search_clear_rect, popup_search_rect, popup_storage_link_rect,
-    quick_slot_label, settings_cancel_rect, settings_excluded_rect, settings_hotkey_rect,
-    settings_max_bytes_rect, settings_max_clips_rect, settings_placement_rects, settings_save_rect,
-    settings_theme_rects, settings_toggle_rect, storage_chip_rects, storage_delete_button_rect,
+    FilterChip, POPUP_FOOTER_HEIGHT, POPUP_GROUP_BAR_HEIGHT, POPUP_HEADER_HEIGHT,
+    POPUP_SLOT_GUTTER, POPUP_TEXT_ROW_DOUBLE, PopupHit, PopupState, PreviewContent, RectF,
+    SETTINGS_FOOTER_HEIGHT, SETTINGS_HEADER_HEIGHT, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT,
+    STORAGE_FOOTER_HEIGHT, STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, SettingsHit, SettingsState,
+    StorageChip, StorageHit, StorageState, popup_chip_rects, popup_list_rect_for,
+    popup_paste_button_rect, popup_preview_rect, popup_preview_toggle_rect,
+    popup_search_clear_rect, popup_search_rect, popup_storage_link_rect, quick_slot_label,
+    settings_cancel_rect, settings_excluded_rect, settings_hotkey_rect, settings_max_bytes_rect,
+    settings_max_clips_rect, settings_placement_rects, settings_save_rect, settings_theme_rects,
+    settings_toggle_rect, storage_chip_rects, storage_delete_button_rect,
     storage_select_visible_rect, storage_undo_button_rect,
 };
 use crate::theme::{ThemeMode, ThemePalette, radii, spacing};
@@ -169,11 +170,134 @@ pub fn render_popup(
         );
     }
 
-    let list_rect = popup_list_rect(width, height, state.preview_open);
+    let group_bar_open = state.show_group_bar();
+    if group_bar_open {
+        let bar_rect = RectF::new(
+            0.0,
+            POPUP_HEADER_HEIGHT,
+            width,
+            POPUP_HEADER_HEIGHT + POPUP_GROUP_BAR_HEIGHT,
+        );
+        fill_rect(target, bar_rect, palette.bg_elevated);
+        draw_line(
+            target,
+            0.0,
+            bar_rect.bottom,
+            width,
+            bar_rect.bottom,
+            palette.border_subtle,
+        );
+        if let Some(prompt) = &state.group_prompt {
+            let input_rect = RectF::new(
+                spacing::SM + 2.0,
+                bar_rect.top + 3.0,
+                width - spacing::SM - 2.0,
+                bar_rect.bottom - 3.0,
+            );
+            fill_round(
+                target,
+                input_rect,
+                radii::BUTTON,
+                if palette.is_dark {
+                    palette.bg_sunken
+                } else {
+                    palette.bg_surface
+                },
+            );
+            stroke_round(target, input_rect, radii::BUTTON, 1.5, palette.accent_ring);
+            let placeholder = if prompt.assign_clip.is_some() {
+                "New group for selected clip (Enter/Esc)..."
+            } else {
+                "New group name (Enter/Esc)..."
+            };
+            let (label, col) = if prompt.text.is_empty() {
+                (placeholder, palette.text_muted)
+            } else {
+                (prompt.text.as_str(), palette.text_primary)
+            };
+            draw_text(
+                target,
+                res,
+                label,
+                RectF::new(
+                    input_rect.left + 8.0,
+                    input_rect.top,
+                    input_rect.right - 8.0,
+                    input_rect.bottom,
+                ),
+                TextStyle::Meta,
+                TextAlign::Leading,
+                col,
+            );
+            if state.caret_visible {
+                let w = measure_text_width(res, &prompt.text, TextStyle::Meta);
+                let cx = (input_rect.left + 8.0 + w)
+                    .clamp(input_rect.left + 8.0, input_rect.right - 9.5);
+                fill_rect(
+                    target,
+                    RectF::new(cx, input_rect.top + 5.0, cx + 1.5, input_rect.bottom - 5.0),
+                    palette.accent_ring,
+                );
+            }
+        } else {
+            for (hit, label, rect) in state.group_bar_items(width) {
+                let active = match hit {
+                    PopupHit::GroupChip(gid) => gid == state.active_group,
+                    PopupHit::MoveTarget(gid) => {
+                        state.selected_row().map(|r| r.group_id) == Some(gid)
+                    }
+                    _ => false,
+                };
+                let hovered = state.hovered == Some(hit);
+                if matches!(hit, PopupHit::GroupDelete(_)) {
+                    fill_round(
+                        target,
+                        rect,
+                        rect.height() * 0.5,
+                        if hovered {
+                            palette.danger_tint
+                        } else {
+                            palette.bg_surface
+                        },
+                    );
+                    stroke_round(
+                        target,
+                        rect,
+                        rect.height() * 0.5,
+                        1.0,
+                        if hovered {
+                            palette.danger
+                        } else {
+                            palette.border_subtle
+                        },
+                    );
+                    draw_text(
+                        target,
+                        res,
+                        &label,
+                        rect,
+                        TextStyle::Meta,
+                        TextAlign::Center,
+                        palette.danger,
+                    );
+                } else {
+                    draw_chip_hovered(target, res, rect, &label, active, hovered, palette);
+                }
+            }
+        }
+    }
+
+    let list_rect = popup_list_rect_for(width, height, state.preview_open, group_bar_open);
     fill_rect(target, list_rect, palette.bg_surface);
 
     if state.preview_open {
-        let preview_rect = popup_preview_rect(width, height, true);
+        let raw_preview = popup_preview_rect(width, height, true);
+        let preview_rect = RectF::new(
+            raw_preview.left,
+            list_rect.top,
+            raw_preview.right,
+            raw_preview.bottom,
+        );
         fill_rect(target, preview_rect, palette.bg_elevated);
         draw_line(
             target,
@@ -282,7 +406,27 @@ pub fn render_popup(
             }
 
             let content_left = gutter_x + spacing::SM;
-            let content_right = row_rect.right - spacing::SM;
+            let content_right = row_rect.right - spacing::SM - if row.pinned { 28.0 } else { 0.0 };
+            if row.pinned {
+                draw_text(
+                    target,
+                    res,
+                    "PIN",
+                    RectF::new(
+                        row_rect.right - 34.0,
+                        row_rect.top + 2.0,
+                        row_rect.right - spacing::SM,
+                        row_rect.top + 18.0,
+                    ),
+                    TextStyle::Meta,
+                    TextAlign::Trailing,
+                    if selected {
+                        palette.accent_tint_text
+                    } else {
+                        palette.accent_text
+                    },
+                );
+            }
             let content_rect = RectF::new(
                 content_left,
                 row_rect.top + 4.0,

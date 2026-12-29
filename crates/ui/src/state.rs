@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use diptych_core::{ClipId, ClipKind, format_bytes};
+use diptych_core::{ClipId, ClipKind, GroupId, format_bytes};
 
 use crate::theme::spacing;
 
@@ -8,6 +8,7 @@ pub const POPUP_COMPACT_WIDTH: f32 = 376.0;
 pub const POPUP_EXPANDED_WIDTH: f32 = 760.0;
 pub const POPUP_CORE_HEIGHT: f32 = 340.0;
 pub const POPUP_CHIP_ROW_HEIGHT: f32 = 28.0;
+pub const POPUP_GROUP_BAR_HEIGHT: f32 = 28.0;
 pub const POPUP_HEIGHT: f32 = POPUP_CORE_HEIGHT + POPUP_CHIP_ROW_HEIGHT;
 pub const POPUP_HEADER_HEIGHT: f32 = 44.0 + POPUP_CHIP_ROW_HEIGHT;
 pub const POPUP_FOOTER_HEIGHT: f32 = 28.0;
@@ -202,6 +203,7 @@ pub struct PopupRow {
     pub raw_size_bytes: u64,
     pub age_label: String,
     pub pinned: bool,
+    pub group_id: Option<GroupId>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -217,11 +219,30 @@ pub enum PreviewContent {
     Note(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupGroup {
+    pub id: GroupId,
+    pub name: String,
+    pub parent: Option<GroupId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupPrompt {
+    pub text: String,
+    pub assign_clip: Option<ClipId>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupHit {
     SearchBox,
     SearchClear,
     FilterChip(FilterChip),
+    GroupBack,
+    GroupChip(Option<GroupId>),
+    GroupAdd,
+    GroupDelete(GroupId),
+    GroupPromptInput,
+    MoveTarget(Option<GroupId>),
     Row(usize),
     PasteButton,
     PreviewToggle,
@@ -239,6 +260,11 @@ pub struct PopupState {
     pub search_focused: bool,
     pub caret_visible: bool,
     pub hovered: Option<PopupHit>,
+    pub groups_open: bool,
+    pub active_group: Option<GroupId>,
+    pub groups: Vec<PopupGroup>,
+    pub group_prompt: Option<GroupPrompt>,
+    pub move_picker_open: bool,
     pub always_on_top: bool,
     pub preview_open: bool,
     pub preview_clip_id: Option<ClipId>,
@@ -248,6 +274,130 @@ pub struct PopupState {
 }
 
 impl PopupState {
+    #[must_use]
+    pub fn show_group_bar(&self) -> bool {
+        self.groups_open || self.group_prompt.is_some() || self.move_picker_open
+    }
+
+    #[must_use]
+    pub fn list_top(&self) -> f32 {
+        POPUP_HEADER_HEIGHT
+            + if self.show_group_bar() {
+                POPUP_GROUP_BAR_HEIGHT
+            } else {
+                0.0
+            }
+    }
+
+    #[must_use]
+    pub fn group_name(&self, id: GroupId) -> Option<&str> {
+        self.groups.iter().find(|g| g.id == id).map(|g| g.name.as_str())
+    }
+
+    #[must_use]
+    pub fn parent_of(&self, id: GroupId) -> Option<GroupId> {
+        self.groups.iter().find(|g| g.id == id).and_then(|g| g.parent)
+    }
+
+    #[must_use]
+    pub fn group_bar_items(&self, width: f32) -> Vec<(PopupHit, String, RectF)> {
+        let top = POPUP_HEADER_HEIGHT + 3.0;
+        let bottom = POPUP_HEADER_HEIGHT + POPUP_GROUP_BAR_HEIGHT - 3.0;
+        let mut out = Vec::new();
+        if self.group_prompt.is_some() {
+            out.push((
+                PopupHit::GroupPromptInput,
+                String::new(),
+                RectF::new(spacing::SM + 2.0, top, (width - spacing::SM - 2.0).max(80.0), bottom),
+            ));
+            return out;
+        }
+        let mut x = spacing::SM + 2.0;
+        let add_w = 24.0;
+        let del_w = if !self.move_picker_open && self.active_group.is_some() {
+            34.0
+        } else {
+            0.0
+        };
+        let max_x = width - spacing::SM - 2.0 - add_w - del_w - if del_w > 0.0 { 4.0 } else { 0.0 };
+
+        if self.move_picker_open {
+            let none_w = 40.0;
+            out.push((
+                PopupHit::MoveTarget(None),
+                "None".to_string(),
+                RectF::new(x, top, x + none_w, bottom),
+            ));
+            x += none_w + 4.0;
+            for g in &self.groups {
+                let w = (g.name.chars().count().min(14) as f32 * 6.8 + 16.0).max(40.0);
+                if x + w > width - spacing::SM - 2.0 {
+                    break;
+                }
+                out.push((
+                    PopupHit::MoveTarget(Some(g.id)),
+                    g.name.clone(),
+                    RectF::new(x, top, x + w, bottom),
+                ));
+                x += w + 4.0;
+            }
+            return out;
+        }
+
+        if self.active_group.is_some() {
+            out.push((
+                PopupHit::GroupBack,
+                "←".to_string(),
+                RectF::new(x, top, x + 22.0, bottom),
+            ));
+            x += 26.0;
+        }
+        let root_w = 34.0;
+        let root_label = self
+            .active_group
+            .and_then(|id| self.group_name(id))
+            .unwrap_or("All");
+        let chip_w = if self.active_group.is_some() {
+            (root_label.chars().count().min(14) as f32 * 6.8 + 16.0).max(40.0)
+        } else {
+            root_w
+        };
+        out.push((
+            PopupHit::GroupChip(self.active_group),
+            root_label.to_string(),
+            RectF::new(x, top, (x + chip_w).min(max_x), bottom),
+        ));
+        x += chip_w + 4.0;
+
+        for g in self.groups.iter().filter(|g| g.parent == self.active_group) {
+            let w = (g.name.chars().count().min(14) as f32 * 6.8 + 16.0).max(40.0);
+            if x + w > max_x {
+                break;
+            }
+            out.push((
+                PopupHit::GroupChip(Some(g.id)),
+                g.name.clone(),
+                RectF::new(x, top, x + w, bottom),
+            ));
+            x += w + 4.0;
+        }
+
+        if let Some(gid) = self.active_group {
+            let del_right = width - spacing::SM - 2.0 - add_w - 4.0;
+            out.push((
+                PopupHit::GroupDelete(gid),
+                "Del".to_string(),
+                RectF::new(del_right - del_w, top, del_right, bottom),
+            ));
+        }
+        let add_right = width - spacing::SM - 2.0;
+        out.push((
+            PopupHit::GroupAdd,
+            "+".to_string(),
+            RectF::new(add_right - add_w, top, add_right, bottom),
+        ));
+        out
+    }
     #[must_use]
     pub fn desired_width(&self) -> f32 {
         if self.preview_open {
@@ -300,7 +450,7 @@ impl PopupState {
 
     #[must_use]
     pub fn visible_layout(&self, width: f32, height: f32) -> Vec<(usize, RectF)> {
-        let list_rect = popup_list_rect(width, height, self.preview_open);
+        let list_rect = popup_list_rect_for(width, height, self.preview_open, self.show_group_bar());
         let mut y = list_rect.top;
         let mut out = Vec::new();
         for (idx, row) in self.rows.iter().enumerate().skip(self.scroll_offset) {
@@ -327,7 +477,7 @@ impl PopupState {
             self.scroll_offset = self.selected;
             return;
         }
-        let list_rect = popup_list_rect(width, height, self.preview_open);
+        let list_rect = popup_list_rect_for(width, height, self.preview_open, self.show_group_bar());
         let list_h = list_rect.height().max(POPUP_TEXT_ROW_SINGLE);
         while self.scroll_offset < self.selected {
             let mut sum = 0.0;
@@ -387,7 +537,14 @@ impl PopupState {
         {
             return Some(PopupHit::PasteButton);
         }
-        let list_rect = popup_list_rect(width, height, self.preview_open);
+        if self.show_group_bar() {
+            for (hit, _, rect) in self.group_bar_items(width) {
+                if rect.contains(x, y) {
+                    return Some(hit);
+                }
+            }
+        }
+        let list_rect = popup_list_rect_for(width, height, self.preview_open, self.show_group_bar());
         if list_rect.contains(x, y) {
             for (idx, rect) in self.visible_layout(width, height) {
                 if rect.contains(x, y) {
@@ -401,17 +558,28 @@ impl PopupState {
 
 #[must_use]
 pub fn popup_list_rect(width: f32, height: f32, preview_open: bool) -> RectF {
+    popup_list_rect_for(width, height, preview_open, false)
+}
+
+#[must_use]
+pub fn popup_list_rect_for(
+    width: f32,
+    height: f32,
+    preview_open: bool,
+    groups_bar_open: bool,
+) -> RectF {
+    let top = POPUP_HEADER_HEIGHT
+        + if groups_bar_open {
+            POPUP_GROUP_BAR_HEIGHT
+        } else {
+            0.0
+        };
     let right = if preview_open {
         (width * 0.50).round()
     } else {
         width
     };
-    RectF::new(
-        0.0,
-        POPUP_HEADER_HEIGHT,
-        right,
-        (height - POPUP_FOOTER_HEIGHT).max(POPUP_HEADER_HEIGHT),
-    )
+    RectF::new(0.0, top, right, (height - POPUP_FOOTER_HEIGHT).max(top))
 }
 
 #[must_use]
@@ -930,6 +1098,7 @@ mod tests {
             raw_size_bytes: bytes,
             age_label: "1m".to_string(),
             pinned: false,
+            group_id: None,
         }
     }
 
