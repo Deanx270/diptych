@@ -27,7 +27,8 @@ use diptych_platform_win32::{
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
     COMPARE_HEIGHT, COMPARE_LINE_HEIGHT, COMPARE_WIDTH, CompareState, D2dResources, FilterChip,
-    GroupPrompt, POPUP_COMPACT_WIDTH, POPUP_HEIGHT, PROPERTIES_HEIGHT, PROPERTIES_WIDTH,
+    GroupPrompt, POPUP_MAX_HEIGHT, POPUP_MAX_WIDTH, POPUP_MIN_HEIGHT, POPUP_MIN_WIDTH,
+    POPUP_PREVIEW_EXTRA, PROPERTIES_HEIGHT, PROPERTIES_WIDTH,
     PopupGroup, PopupHit, PopupRow, PopupState, PreviewContent, PropertiesHit, PropertiesState,
     SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT, STORAGE_WIDTH, SettingsHit, SettingsState,
     StorageHit, StorageRow, StorageSortChoice, StorageState, ThemeMode, ThemePalette,
@@ -51,10 +52,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowW, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HTCAPTION, HTCLIENT,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
     HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDI_APPLICATION, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_OK,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW,
+    IDI_APPLICATION, IDYES, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG,
+    MessageBoxW,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage,
     RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
@@ -62,8 +66,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
     WM_COMMAND, WM_DESTROY, WM_DROPFILES, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_GETMINMAXINFO, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
@@ -235,6 +239,7 @@ struct AppState {
     in_drag: bool,
     in_menu: bool,
     pending_format_picker: Option<(ClipId, Vec<(FormatId, String)>)>,
+    pending_delete_confirm: bool,
     copy_buffers: [Option<ClipFormats>; 3],
     pending_copy_buffer: Option<usize>,
     buffer_hotkey_status: Vec<String>,
@@ -377,6 +382,14 @@ fn main() {
         0,
         WindowHandle::from_raw(HWND_MESSAGE),
     );
+    let init_popup = PopupState {
+        lines_per_clip: config.lines_per_clip,
+        custom_compact_width: config.popup_width.map_or(0.0, |w| w as f32),
+        custom_height: config.popup_height.map_or(0.0, |h| h as f32),
+        ..PopupState::default()
+    };
+    let init_popup_w = init_popup.desired_width() as i32;
+    let init_popup_h = init_popup.desired_height() as i32;
     let popup_hwnd = create_window(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         &popup_class,
@@ -384,13 +397,12 @@ fn main() {
         WS_POPUP,
         100,
         100,
-        POPUP_COMPACT_WIDTH as i32,
-        POPUP_HEIGHT as i32,
+        init_popup_w,
+        init_popup_h,
         WindowHandle::NULL,
     );
     accept_file_drops(popup_hwnd);
     set_window_opacity(popup_hwnd, config.popup_opacity_pct);
-    let lines_per_clip = config.lines_per_clip;
     let storage_hwnd = create_window(
         0,
         &storage_class,
@@ -445,7 +457,7 @@ fn main() {
     apply_dwm_chrome(compare_hwnd.0, palette.is_dark);
 
     let popup_rt = d2d
-        .create_target(popup_hwnd.0, POPUP_COMPACT_WIDTH as u32, POPUP_HEIGHT as u32)
+        .create_target(popup_hwnd.0, init_popup_w as u32, init_popup_h as u32)
         .ok();
     let storage_rt = d2d
         .create_target(storage_hwnd.0, STORAGE_WIDTH as u32, STORAGE_HEIGHT as u32)
@@ -503,10 +515,7 @@ fn main() {
             index: SearchIndex::new(),
             fts_generation: 0,
             hotkey_warning,
-            popup: PopupState {
-                lines_per_clip,
-                ..PopupState::default()
-            },
+            popup: init_popup,
             storage: StorageState::default(),
             settings: SettingsState::default(),
             props: PropertiesState::default(),
@@ -515,6 +524,7 @@ fn main() {
             in_drag: false,
             in_menu: false,
             pending_format_picker: None,
+            pending_delete_confirm: false,
             copy_buffers: [None, None, None],
             pending_copy_buffer: None,
             buffer_hotkey_status,
@@ -753,7 +763,7 @@ fn is_legacy_dib_label(label: &str) -> bool {
 fn toggle_preview_pane(state: &mut AppState) {
     state.popup.preview_open = !state.popup.preview_open;
     let w = state.popup.desired_width() as i32;
-    let h = POPUP_HEIGHT as i32;
+    let h = state.popup.desired_height() as i32;
     let mut rect = RECT {
         left: 0,
         top: 0,
@@ -1010,7 +1020,7 @@ fn show_popup(state: &mut AppState, mode: PopupAnchorMode) {
     }
 
     let desired_w = state.popup.desired_width() as i32;
-    let desired_h = POPUP_HEIGHT as i32;
+    let desired_h = state.popup.desired_height() as i32;
     let (x, y) =
         position_popup_with_previous(desired_w, desired_h, mode, state.config.popup_previous_pos());
     state.popup.chip = FilterChip::All;
@@ -1503,6 +1513,15 @@ fn handle_worker_events(state: &mut AppState) {
                 state.index.clear_group(gid);
                 if state.popup.active_group == Some(gid) {
                     state.popup.active_group = parent;
+                }
+                if state.popup.groups.is_empty() {
+                    // Collapse the strip when the last group is gone so a redundant root pill does not linger.
+                    state.popup.groups_open = false;
+                    state.config.groups_bar_open = None;
+                    let _ = state.config.save(&state.config_path);
+                    let (w, h) = client_size(state.popup_hwnd);
+                    state.popup.clamp_selection(w, h);
+                    queue_visible_popup_thumbs(state);
                 }
                 refresh_popup_results(state);
                 state.popup.status_hint = Some("Group removed (clips kept)".to_string());
@@ -2296,7 +2315,13 @@ fn execute_row_menu_action(state: &mut AppState, action: RowMenuAction, snap: &R
                 state.worker.send(WorkerJob::ExportClip(id));
             }
         }
-        RowMenuAction::Delete => delete_selected_popup_clip(state),
+        RowMenuAction::Delete => {
+            if state.config.confirm_delete {
+                state.pending_delete_confirm = true;
+            } else {
+                delete_selected_popup_clip(state);
+            }
+        }
         RowMenuAction::TogglePreview => toggle_preview_pane(state),
         RowMenuAction::OpenStorage => show_storage(state),
         RowMenuAction::OpenSettings => open_settings(state),
@@ -2807,6 +2832,38 @@ unsafe extern "system" fn msg_wnd_proc(
     }
 }
 
+fn confirm_and_delete_popup_if_pending(hwnd: HWND) {
+    let mut info = None;
+    with_app(|state| {
+        if state.pending_delete_confirm {
+            state.pending_delete_confirm = false;
+            let count = state.popup.selected_ids().len();
+            if count > 0 {
+                info = Some(count);
+                state.in_menu = true;
+            }
+        }
+    });
+    if let Some(count) = info {
+        let prompt = if count == 1 {
+            "Delete the selected clip?".to_string()
+        } else {
+            format!("Delete {count} selected clips?")
+        };
+        let body = to_wide_null(&prompt);
+        let title = to_wide_null("Diptych — Confirm Delete");
+        // SAFETY: Runs modal confirmation outside `with_app` so nested messages never re-borrow `APP`.
+        let yes = unsafe { MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION) }
+            == IDYES;
+        with_app(|state| {
+            state.in_menu = false;
+            if yes {
+                delete_selected_popup_clip(state);
+            }
+        });
+    }
+}
+
 unsafe extern "system" fn popup_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2814,6 +2871,47 @@ unsafe extern "system" fn popup_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_GETMINMAXINFO => {
+            if lparam != 0 {
+                let mut min_w = POPUP_MIN_WIDTH as i32;
+                let mut max_w = POPUP_MAX_WIDTH as i32;
+                with_app(|state| {
+                    if state.popup.preview_open {
+                        min_w += POPUP_PREVIEW_EXTRA as i32;
+                        max_w += POPUP_PREVIEW_EXTRA as i32;
+                    }
+                });
+                // SAFETY: Windows passes a valid mutable `MINMAXINFO` pointer for `WM_GETMINMAXINFO`.
+                unsafe {
+                    let info = &mut *(lparam as *mut MINMAXINFO);
+                    info.ptMinTrackSize.x = min_w;
+                    info.ptMinTrackSize.y = POPUP_MIN_HEIGHT as i32;
+                    info.ptMaxTrackSize.x = max_w;
+                    info.ptMaxTrackSize.y = POPUP_MAX_HEIGHT as i32;
+                }
+            }
+            0
+        }
+        WM_NCHITTEST => {
+            let (x, y) = cursor_client_point(hwnd);
+            let (w, h) = client_size(WindowHandle::from_raw(hwnd));
+            let near_left = x <= 4.0;
+            let near_right = x >= w - 4.0;
+            let near_bottom = y >= h - 5.0;
+            if x >= w - 9.0 && y >= h - 9.0 {
+                HTBOTTOMRIGHT as LRESULT
+            } else if x <= 9.0 && y >= h - 9.0 {
+                HTBOTTOMLEFT as LRESULT
+            } else if near_bottom {
+                HTBOTTOM as LRESULT
+            } else if near_left {
+                HTLEFT as LRESULT
+            } else if near_right {
+                HTRIGHT as LRESULT
+            } else {
+                HTCLIENT as LRESULT
+            }
+        }
         WM_SIZE => {
             let (w, h) = client_size(WindowHandle::from_raw(hwnd));
             with_app(|state| {
@@ -3088,7 +3186,13 @@ unsafe extern "system" fn popup_wnd_proc(
                         });
                     }
                 }
-                VK_DELETE => delete_selected_popup_clip(state),
+                VK_DELETE => {
+                    if state.config.confirm_delete {
+                        state.pending_delete_confirm = true;
+                    } else {
+                        delete_selected_popup_clip(state);
+                    }
+                }
                 key if ctrl && key == u16::from(b'Z') => undo_last_delete(state),
                 key if ctrl
                     && state.popup.should_show_slots()
@@ -3145,6 +3249,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 _ => {}
                 }
             });
+            confirm_and_delete_popup_if_pending(hwnd);
             0
         }
         WM_CHAR => {
@@ -3581,8 +3686,21 @@ unsafe extern "system" fn popup_wnd_proc(
                 GetWindowRect(hwnd, &mut rect);
             }
             with_app(|state| {
+                let raw_w = (rect.right - rect.left) as f32;
+                let raw_h = (rect.bottom - rect.top) as f32;
+                let compact_w = if state.popup.preview_open {
+                    raw_w - POPUP_PREVIEW_EXTRA
+                } else {
+                    raw_w
+                }
+                .clamp(POPUP_MIN_WIDTH, POPUP_MAX_WIDTH);
+                let clamped_h = raw_h.clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT);
+                state.popup.custom_compact_width = compact_w;
+                state.popup.custom_height = clamped_h;
                 state.config.popup_x = Some(rect.left);
                 state.config.popup_y = Some(rect.top);
+                state.config.popup_width = Some(compact_w.round() as i32);
+                state.config.popup_height = Some(clamped_h.round() as i32);
                 let _ = state.config.save(&state.config_path);
             });
             0
@@ -3681,6 +3799,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         execute_row_menu_action(state, act, &snapshot);
                     }
                 });
+                confirm_and_delete_popup_if_pending(hwnd);
             }
             0
         }
