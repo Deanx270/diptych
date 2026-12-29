@@ -4230,8 +4230,8 @@ unsafe extern "system" fn storage_wnd_proc(
                 state.storage.search_focused = false;
                 state.storage.scrollbar_dragging = false;
                 state.storage.hovered = None;
+                state.storage.rows.clear();
                 state.storage_thumbs.clear();
-                state.storage_rt = None;
                 state.worker.send(WorkerJob::TrimMemory);
                 sync_caret_timer(state);
             });
@@ -4472,7 +4472,6 @@ unsafe extern "system" fn settings_wnd_proc(
                 state.pending_hotkey = None;
                 state.settings.editing_excluded = false;
                 state.settings.hovered = None;
-                state.settings_rt = None;
                 sync_caret_timer(state);
             });
             unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -4637,7 +4636,6 @@ unsafe extern "system" fn props_wnd_proc(
             with_app(|state| {
                 state.props.editing_text = false;
                 state.props.hovered = None;
-                state.props_rt = None;
                 sync_caret_timer(state);
             });
             unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -4705,7 +4703,6 @@ unsafe extern "system" fn compare_wnd_proc(
         WM_KEYDOWN if wparam as u16 == VK_ESCAPE => {
             with_app(|state| {
                 state.compare.lines.clear();
-                state.compare_rt = None;
             });
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             0
@@ -4713,7 +4710,6 @@ unsafe extern "system" fn compare_wnd_proc(
         WM_CLOSE => {
             with_app(|state| {
                 state.compare.lines.clear();
-                state.compare_rt = None;
             });
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             0
