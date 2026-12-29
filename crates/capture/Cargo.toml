@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+diptych-core = { path = "../core" }
+diptych-store = { path = "../store" }
 png = "0.18"
 
 [lints]

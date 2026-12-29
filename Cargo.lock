@@ -92,6 +92,8 @@ version = "0.1.0"
 name = "diptych-capture"
 version = "0.1.0"
 dependencies = [
+ "diptych-core",
+ "diptych-store",
  "png",
 ]
 
