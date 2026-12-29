@@ -1,0 +1,475 @@
+use std::fmt;
+use std::path::Path;
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, POINT, RECT,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
+use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows_sys::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegGetValueW,
+    RegOpenKeyExW, RegSetValueExW, RRF_RT_REG_DWORD,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW,
+    RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL, VK_V,
+};
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GUITHREADINFO, GetCursorPos, GetGUIThreadInfo, GetWindowThreadProcessId, HICON,
+    SetForegroundWindow,
+};
+
+use crate::error::Win32Error;
+
+const DRIVE_FIXED: u32 = 3;
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const THEME_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+
+/// `Send`/`Sync` wrapper around a Win32 `HWND` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowHandle(pub isize);
+
+impl WindowHandle {
+    pub const NULL: Self = Self(0);
+
+    #[must_use]
+    pub fn from_raw(hwnd: HWND) -> Self {
+        Self(hwnd as isize)
+    }
+
+    #[must_use]
+    pub fn as_raw(self) -> HWND {
+        self.0 as HWND
+    }
+
+    #[must_use]
+    pub fn is_null(self) -> bool {
+        self.0 == 0
+    }
+}
+
+#[must_use]
+pub fn to_wide_null(text: &str) -> Vec<u16> {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    wide
+}
+
+#[must_use]
+pub fn from_wide_null(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+#[derive(Debug)]
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl SingleInstanceGuard {
+    pub fn acquire(name: &str) -> Result<Option<Self>, Win32Error> {
+        let wide = to_wide_null(name);
+        // SAFETY: `wide` is NUL-terminated UTF-16 valid for the call duration.
+        let handle = unsafe { CreateMutexW(ptr::null(), 0, wide.as_ptr()) };
+        if handle.is_null() {
+            return Err(Win32Error::new("CreateMutexW", unsafe { GetLastError() }));
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: Close duplicate handle before returning `None`.
+            unsafe { CloseHandle(handle) };
+            return Ok(None);
+        }
+        Ok(Some(Self { handle }))
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: Handle was returned by a successful `CreateMutexW`.
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Returns `true` only when `path` resides on a fixed local drive (safe for SQLite `mmap`).
+#[must_use]
+pub fn is_local_fixed_drive(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let Some(root) = drive_root_from_path(&text) else {
+        return false;
+    };
+    let wide = to_wide_null(&root);
+    // SAFETY: `wide` is a NUL-terminated root path such as `C:\`.
+    unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED }
+}
+
+fn drive_root_from_path(text: &str) -> Option<String> {
+    let trimmed = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = bytes[0] as char;
+        return Some(format!("{drive}:\\"));
+    }
+    None
+}
+
+#[must_use]
+pub fn process_name_for_hwnd(hwnd: WindowHandle) -> Option<String> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: Caller provides a window handle value; Windows validates it and rejects stale handles.
+    unsafe {
+        GetWindowThreadProcessId(hwnd.as_raw(), &mut pid);
+    }
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Opens process with minimal read-only query rights.
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if proc_handle.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: Valid process handle and writable UTF-16 buffer with matching capacity.
+    let ok = unsafe { QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len) };
+    // SAFETY: Always close the handle returned by `OpenProcess`.
+    unsafe { CloseHandle(proc_handle) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    Path::new(&full)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(ToOwned::to_owned)
+}
+
+#[must_use]
+pub fn is_system_dark_mode() -> bool {
+    let subkey = to_wide_null(THEME_SUBKEY);
+    let value = to_wide_null("AppsUseLightTheme");
+    let mut data = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: All pointers and buffer sizes match the DWORD output.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return true;
+    }
+    data == 0
+}
+
+#[must_use]
+pub fn caret_or_cursor_point() -> (i32, i32) {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `cbSize` is initialized accurately for `GUITHREADINFO`.
+    if unsafe { GetGUIThreadInfo(0, &mut info) } != 0 && !info.hwndCaret.is_null() {
+        let mut pt = POINT {
+            x: info.rcCaret.left,
+            y: info.rcCaret.bottom,
+        };
+        // SAFETY: `info.hwndCaret` is reported non-null by `GetGUIThreadInfo`.
+        if unsafe { ClientToScreen(info.hwndCaret, &mut pt) } != 0 {
+            return (pt.x, pt.y);
+        }
+    }
+
+    let mut cursor = POINT { x: 0, y: 0 };
+    // SAFETY: Valid mutable `POINT`.
+    unsafe {
+        GetCursorPos(&mut cursor);
+    }
+    (cursor.x, cursor.y)
+}
+
+#[must_use]
+pub fn clamp_window_to_monitor(x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
+    let pt = POINT { x, y };
+    // SAFETY: Pure query returning the nearest monitor handle.
+    let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `cbSize` matches `MONITORINFO` size.
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return (x, y);
+    }
+    clamp_against_work_area(x, y, width, height, info.rcWork)
+}
+
+fn clamp_against_work_area(x: i32, y: i32, width: i32, height: i32, work: RECT) -> (i32, i32) {
+    let max_x = (work.right - width).max(work.left);
+    let max_y = (work.bottom - height).max(work.top);
+    (x.clamp(work.left, max_x), y.clamp(work.top, max_y))
+}
+
+pub fn register_global_hotkey(
+    hwnd: WindowHandle,
+    id: i32,
+    modifiers: u32,
+    vk: u32,
+) -> Result<(), Win32Error> {
+    // SAFETY: `hwnd.as_raw()` is either null (thread queue) or a window handle validated by Win32.
+    if unsafe { RegisterHotKey(hwnd.as_raw(), id, modifiers, vk) } == 0 {
+        return Err(Win32Error::new("RegisterHotKey", unsafe { GetLastError() }));
+    }
+    Ok(())
+}
+
+pub fn unregister_global_hotkey(hwnd: WindowHandle, id: i32) {
+    // SAFETY: Unregisters hotkey if present; harmless if already removed.
+    unsafe {
+        UnregisterHotKey(hwnd.as_raw(), id);
+    }
+}
+
+pub fn add_clipboard_listener(hwnd: WindowHandle) -> Result<(), Win32Error> {
+    // SAFETY: Registers `hwnd` to receive `WM_CLIPBOARDUPDATE`.
+    if unsafe { AddClipboardFormatListener(hwnd.as_raw()) } == 0 {
+        return Err(Win32Error::new("AddClipboardFormatListener", unsafe {
+            GetLastError()
+        }));
+    }
+    Ok(())
+}
+
+pub fn remove_clipboard_listener(hwnd: WindowHandle) {
+    // SAFETY: Unregisters `hwnd` if previously registered.
+    unsafe {
+        RemoveClipboardFormatListener(hwnd.as_raw());
+    }
+}
+
+pub fn restore_foreground(hwnd: WindowHandle) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: Attempts to restore focus to the saved target window; Win32 validates the handle.
+    unsafe { SetForegroundWindow(hwnd.as_raw()) != 0 }
+}
+
+pub fn send_ctrl_v() -> Result<(), Win32Error> {
+    // SAFETY: Pure key-code translation table lookup.
+    let ctrl_scan = unsafe { MapVirtualKeyW(u32::from(VK_CONTROL), MAPVK_VK_TO_VSC) } as u16;
+    let v_scan = unsafe { MapVirtualKeyW(u32::from(VK_V), MAPVK_VK_TO_VSC) } as u16;
+
+    let key = |vk: u16, scan: u16, flags: u32| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+
+    let events = [
+        key(VK_CONTROL, ctrl_scan, 0),
+        key(VK_V, v_scan, 0),
+        key(VK_V, v_scan, KEYEVENTF_KEYUP),
+        key(VK_CONTROL, ctrl_scan, KEYEVENTF_KEYUP),
+    ];
+
+    // SAFETY: `events` is a contiguous initialized array of `INPUT` structs.
+    let sent = unsafe {
+        SendInput(
+            events.len() as u32,
+            events.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    if sent != events.len() as u32 {
+        return Err(Win32Error::new("SendInput", unsafe { GetLastError() }));
+    }
+    Ok(())
+}
+
+pub fn set_autostart(enabled: bool, value_name: &str, exe_path: &Path) -> Result<(), Win32Error> {
+    let subkey = to_wide_null(RUN_SUBKEY);
+    let mut hkey = ptr::null_mut();
+    // SAFETY: Opens HKCU Run key with `KEY_SET_VALUE` only.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if status != 0 {
+        return Err(Win32Error::new("RegOpenKeyExW", status));
+    }
+
+    let name = to_wide_null(value_name);
+    let op_status = if enabled {
+        let quoted = format!("\"{}\"", exe_path.display());
+        let data = to_wide_null(&quoted);
+        // SAFETY: `data` is NUL-terminated UTF-16 and byte length matches `size_of_val`.
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * size_of::<u16>()) as u32,
+            )
+        }
+    } else {
+        // SAFETY: Deletes named Run entry if present.
+        unsafe { RegDeleteValueW(hkey, name.as_ptr()) }
+    };
+    // SAFETY: Always closes the opened registry handle.
+    unsafe { RegCloseKey(hkey) };
+
+    if op_status != 0 && (enabled || op_status != 2) {
+        return Err(Win32Error::new("RegistryAutostart", op_status));
+    }
+    Ok(())
+}
+
+pub struct TrayIcon {
+    data: NOTIFYICONDATAW,
+    added: bool,
+}
+
+impl fmt::Debug for TrayIcon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrayIcon")
+            .field("id", &self.data.uID)
+            .field("added", &self.added)
+            .finish()
+    }
+}
+
+impl TrayIcon {
+    pub fn add(
+        hwnd: WindowHandle,
+        id: u32,
+        callback_message: u32,
+        icon: HICON,
+        tooltip: &str,
+    ) -> Result<Self, Win32Error> {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd.as_raw(),
+            uID: id,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: callback_message,
+            hIcon: icon,
+            ..Default::default()
+        };
+        write_tip(&mut data.szTip, tooltip);
+        // SAFETY: `data` is fully initialized with accurate `cbSize`.
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
+            return Err(Win32Error::new("Shell_NotifyIconW(NIM_ADD)", unsafe {
+                GetLastError()
+            }));
+        }
+        Ok(Self { data, added: true })
+    }
+
+    pub fn set_tooltip(&mut self, tooltip: &str) -> Result<(), Win32Error> {
+        self.data.uFlags = NIF_TIP;
+        write_tip(&mut self.data.szTip, tooltip);
+        // SAFETY: `self.data` remains valid while tray icon is registered.
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) } == 0 {
+            return Err(Win32Error::new("Shell_NotifyIconW(NIM_MODIFY)", unsafe {
+                GetLastError()
+            }));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        if self.added {
+            // SAFETY: Removes the previously added notification icon.
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &self.data);
+            }
+            self.added = false;
+        }
+    }
+}
+
+fn write_tip(dst: &mut [u16; 128], text: &str) {
+    dst.fill(0);
+    for (slot, unit) in dst.iter_mut().take(127).zip(text.encode_utf16()) {
+        *slot = unit;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_string_round_trips() {
+        let wide = to_wide_null("Diptych 🦀");
+        assert_eq!(wide.last(), Some(&0));
+        assert_eq!(from_wide_null(&wide), "Diptych 🦀");
+    }
+
+    #[test]
+    fn drive_root_parser_and_fixed_drive_check_work() {
+        assert_eq!(drive_root_from_path(r"E:\Docs\diptych.db").as_deref(), Some(r"E:\"));
+        assert_eq!(drive_root_from_path(r"\\server\share\diptych.db"), None);
+        assert!(is_local_fixed_drive(Path::new(env!("CARGO_MANIFEST_DIR"))));
+        assert!(!is_local_fixed_drive(Path::new(r"\\server\share\diptych.db")));
+    }
+
+    #[test]
+    fn clamps_popup_inside_monitor_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(clamp_against_work_area(-50, -10, 600, 400, work), (0, 0));
+        assert_eq!(clamp_against_work_area(1800, 900, 600, 400, work), (1320, 640));
+        let (x, y) = clamp_window_to_monitor(99_999, 99_999, 400, 300);
+        assert!(x < 99_999 && y < 99_999);
+    }
+
+    #[test]
+    fn reads_system_theme_without_error() {
+        let _ = is_system_dark_mode();
+    }
+}

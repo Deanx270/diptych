@@ -108,6 +108,10 @@ dependencies = [
 [[package]]
 name = "diptych-platform-win32"
 version = "0.1.0"
+dependencies = [
+ "diptych-core",
+ "windows-sys 0.101.0",
+]
 
 [[package]]
 name = "diptych-store"
