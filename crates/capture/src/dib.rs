@@ -189,6 +189,18 @@ pub fn synthesize_dib_from_png(png: &[u8]) -> Option<Vec<u8>> {
 
 /// Generates a compact PNG thumbnail fitting within `max_edge` while preserving aspect ratio.
 #[must_use]
+/// Reads width and height from a PNG `IHDR` header without decoding pixel data.
+pub fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() < 24 || &png[..8] != SIG || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(png[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(png[20..24].try_into().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+#[must_use]
 pub fn generate_png_thumbnail(png: &[u8], max_edge: u32) -> Option<Vec<u8>> {
     if max_edge == 0 {
         return None;
@@ -646,6 +658,15 @@ mod tests {
         write_u32(&mut v5, 56, PROFILE_EMBEDDED);
         assert!(encode_dib_to_png(&v5).is_none());
         assert!(!dib_equivalent_to_png(&v5, &png_b));
+    }
+
+    #[test]
+    fn reads_png_dimensions_from_ihdr_and_rejects_invalid() {
+        let pixels = vec![[10u8, 20, 30, 255]; 12 * 7];
+        let img = sample_dib_bgra(12, 7, &pixels);
+        let png = encode_dib_to_png(&img).unwrap();
+        assert_eq!(png_dimensions(&png), Some((12, 7)));
+        assert_eq!(png_dimensions(b"not a png"), None);
     }
 
     #[test]
