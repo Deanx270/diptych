@@ -349,6 +349,7 @@ pub fn render_popup(
         for (draw_i, (idx, row_rect)) in state.visible_layout(width, height).into_iter().enumerate() {
             let row = &state.rows[idx];
             let selected = idx == state.selected;
+            let in_multi = state.multi_selected.contains(&row.id);
             let paint_rect = RectF::new(
                 row_rect.left,
                 row_rect.top,
@@ -357,7 +358,7 @@ pub fn render_popup(
             );
             last_bottom = paint_rect.bottom;
 
-            if selected {
+            if selected || in_multi {
                 let sel_rect = RectF::new(
                     paint_rect.left + 1.0,
                     paint_rect.top + 1.0,
@@ -373,7 +374,17 @@ pub fn render_popup(
                     sel_rect.bottom,
                     palette.accent_ring.with_alpha(115),
                 );
-                stroke_round(target, sel_rect, radii::ROW, 1.5, palette.accent_ring);
+                stroke_round(
+                    target,
+                    sel_rect,
+                    radii::ROW,
+                    if selected { 1.5 } else { 1.0 },
+                    if selected {
+                        palette.accent_ring
+                    } else {
+                        palette.accent_ring.with_alpha(160)
+                    },
+                );
             } else {
                 if state.hovered == Some(PopupHit::Row(idx)) {
                     fill_rect(target, paint_rect, palette.bg_hover);
@@ -397,7 +408,7 @@ pub fn render_popup(
                     palette.border_subtle,
                 );
             }
-            prev_selected = selected;
+            prev_selected = selected || in_multi;
 
             if show_slots && let Some(slot) = quick_slot_label(idx) {
                 draw_text(
@@ -587,7 +598,10 @@ pub fn render_popup(
     );
     draw_line(target, 0.0, footer_top, width, footer_top, palette.border_subtle);
     let count_hint;
-    let hint = if let Some(msg) = state.status_hint.as_deref() {
+    let hint = if state.multi_selected.len() >= 2 {
+        count_hint = format!("{} selected — Enter to paste", state.multi_selected.len());
+        &count_hint
+    } else if let Some(msg) = state.status_hint.as_deref() {
         msg
     } else if !state.query.is_empty() || state.chip != FilterChip::All {
         count_hint = match state.rows.len() {

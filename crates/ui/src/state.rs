@@ -264,6 +264,7 @@ pub struct PopupState {
     pub rows: Vec<PopupRow>,
     pub thumb_dims: HashMap<ClipId, (u32, u32)>,
     pub selected: usize,
+    pub multi_selected: HashSet<ClipId>,
     pub scroll_offset: usize,
     pub wheel_accum: i32,
     pub scrollbar_dragging: bool,
@@ -451,6 +452,56 @@ impl PopupState {
     #[must_use]
     pub fn selected_row(&self) -> Option<&PopupRow> {
         self.rows.get(self.selected)
+    }
+
+    /// Returns selected clip IDs in list order (`multi_selected` when 2+ clips are marked).
+    #[must_use]
+    pub fn selected_ids(&self) -> Vec<ClipId> {
+        if self.multi_selected.len() >= 2 {
+            let ordered: Vec<ClipId> = self
+                .rows
+                .iter()
+                .filter(|r| self.multi_selected.contains(&r.id))
+                .map(|r| r.id)
+                .collect();
+            if !ordered.is_empty() {
+                return ordered;
+            }
+        }
+        self.selected_row().map(|r| vec![r.id]).unwrap_or_default()
+    }
+
+    pub fn toggle_multi_select(&mut self, idx: usize) {
+        let Some(id) = self.rows.get(idx).map(|r| r.id) else {
+            return;
+        };
+        if self.multi_selected.is_empty()
+            && let Some(cur) = self.selected_row().map(|r| r.id)
+            && cur != id
+        {
+            self.multi_selected.insert(cur);
+        }
+        if !self.multi_selected.remove(&id) {
+            self.multi_selected.insert(id);
+        }
+        self.selected = idx;
+    }
+
+    pub fn extend_selection(&mut self, delta: isize, width: f32, height: f32) {
+        if self.rows.is_empty() {
+            return;
+        }
+        if let Some(cur) = self.selected_row().map(|r| r.id) {
+            self.multi_selected.insert(cur);
+        }
+        self.move_selection(delta, width, height);
+        if let Some(next) = self.selected_row().map(|r| r.id) {
+            self.multi_selected.insert(next);
+        }
+    }
+
+    pub fn clear_multi_select(&mut self) {
+        self.multi_selected.clear();
     }
 
     #[must_use]
@@ -1516,6 +1567,23 @@ mod tests {
         state.chip = FilterChip::All;
         state.query = "foo".to_string();
         assert!(!state.should_show_slots());
+    }
+
+    #[test]
+    fn multi_select_returns_ids_in_list_order() {
+        let mut state = PopupState {
+            rows: vec![
+                row(1, ClipKind::Text, 10),
+                row(2, ClipKind::Text, 10),
+                row(3, ClipKind::Text, 10),
+            ],
+            selected: 0,
+            ..PopupState::default()
+        };
+        state.toggle_multi_select(2);
+        assert_eq!(state.selected_ids(), vec![ClipId(1), ClipId(3)]);
+        state.clear_multi_select();
+        assert_eq!(state.selected_ids(), vec![ClipId(3)]);
     }
 
     #[test]
