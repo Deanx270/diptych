@@ -21,6 +21,7 @@ pub struct FormatPolicy {
     pub zstd_threshold_bytes: u64,
     pub external_blob_threshold_bytes: u64,
     pub custom_format_allowlist: Vec<String>,
+    pub included_apps: Vec<String>,
     pub excluded_apps: Vec<String>,
 }
 
@@ -33,6 +34,7 @@ impl Default for FormatPolicy {
             zstd_threshold_bytes: DEFAULT_ZSTD_THRESHOLD_BYTES,
             external_blob_threshold_bytes: DEFAULT_EXTERNAL_BLOB_THRESHOLD_BYTES,
             custom_format_allowlist: Vec::new(),
+            included_apps: Vec::new(),
             excluded_apps: Vec::new(),
         }
     }
@@ -63,6 +65,7 @@ pub enum CaptureSkipReason {
     SelfGenerated,
     PrivacyMarker,
     ExcludedApp(String),
+    NotIncludedApp(String),
     NoRetainedFormats,
     ClipBudgetExceeded { total_bytes: u64, limit_bytes: u64 },
 }
@@ -118,6 +121,18 @@ pub fn check_capture_allowed(
             .any(|rule| !rule.is_empty() && lower.contains(&rule.to_ascii_lowercase()))
         {
             return Err(CaptureSkipReason::ExcludedApp(app.to_string()));
+        }
+        let has_specific_include = policy
+            .included_apps
+            .iter()
+            .any(|r| !r.is_empty() && r.trim() != "*");
+        if has_specific_include
+            && !policy.included_apps.iter().any(|rule| {
+                let t = rule.trim();
+                !t.is_empty() && (t == "*" || lower.contains(&t.to_ascii_lowercase()))
+            })
+        {
+            return Err(CaptureSkipReason::NotIncludedApp(app.to_string()));
         }
     }
     Ok(())
@@ -358,6 +373,28 @@ mod tests {
         );
         assert_eq!(
             check_capture_allowed(PrivacyFlags::default(), Some("Code.exe"), &policy),
+            Ok(())
+        );
+
+        let include_only = FormatPolicy {
+            included_apps: vec!["Code.exe".to_string()],
+            excluded_apps: vec!["KeePassXC".to_string()],
+            ..FormatPolicy::default()
+        };
+        assert_eq!(
+            check_capture_allowed(PrivacyFlags::default(), Some("Code.exe"), &include_only),
+            Ok(())
+        );
+        assert_eq!(
+            check_capture_allowed(PrivacyFlags::default(), Some("Notepad.exe"), &include_only),
+            Err(CaptureSkipReason::NotIncludedApp("Notepad.exe".to_string()))
+        );
+        let wildcard_include = FormatPolicy {
+            included_apps: vec!["*".to_string()],
+            ..FormatPolicy::default()
+        };
+        assert_eq!(
+            check_capture_allowed(PrivacyFlags::default(), Some("Notepad.exe"), &wildcard_include),
             Ok(())
         );
     }
