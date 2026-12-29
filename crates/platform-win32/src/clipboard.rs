@@ -21,6 +21,8 @@ use crate::window::{WindowHandle, process_name_for_hwnd, to_wide_null};
 
 const OPEN_RETRIES: usize = 3;
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(5);
+const MAX_CLIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const LEGACY_VIEWER_IGNORE: &str = "Clipboard Viewer Ignore";
 
 #[derive(Debug, Clone, Copy)]
 pub struct RegisteredFormats {
@@ -29,6 +31,7 @@ pub struct RegisteredFormats {
     pub rtf: u32,
     pub exclude_monitor: u32,
     pub can_include_history: u32,
+    pub viewer_ignore: u32,
     pub diptych_ignore: u32,
 }
 
@@ -40,6 +43,7 @@ impl RegisteredFormats {
             rtf: register_format(FormatId::RTF)?,
             exclude_monitor: register_format(FormatId::EXCLUDE_MONITOR)?,
             can_include_history: register_format(FormatId::CAN_INCLUDE_HISTORY)?,
+            viewer_ignore: register_format(LEGACY_VIEWER_IGNORE)?,
             diptych_ignore: register_format(FormatId::DIPTYCH_IGNORE)?,
         })
     }
@@ -137,6 +141,7 @@ pub fn read_clipboard_clip(
     };
 
     let mut raw_formats = Vec::new();
+    let mut total_read = 0u64;
     let mut fmt_id = 0u32;
     loop {
         // SAFETY: Clipboard is held open by `_guard`.
@@ -157,7 +162,10 @@ pub fn read_clipboard_clip(
         }
         // SAFETY: `handle` is a valid global handle owned by the clipboard while held open.
         let size = unsafe { GlobalSize(handle) };
-        if size == 0 || size as u64 > policy.max_format_bytes {
+        if size == 0
+            || size as u64 > policy.max_format_bytes
+            || total_read.saturating_add(size as u64) > MAX_CLIP_TOTAL_BYTES
+        {
             continue;
         }
         let Some(locked) = GlobalLockGuard::lock(handle) else {
@@ -165,6 +173,7 @@ pub fn read_clipboard_clip(
         };
         // SAFETY: `locked.ptr` is valid for at least `size` bytes while locked and clipboard is open.
         let bytes = unsafe { std::slice::from_raw_parts(locked.ptr.cast::<u8>(), size) }.to_vec();
+        total_read = total_read.saturating_add(size as u64);
         raw_formats.push(RawFormat {
             format: FormatId::new(name),
             data: bytes,
@@ -217,7 +226,8 @@ pub fn flush_ole_clipboard() {
 fn read_privacy_flags_locked(formats: RegisteredFormats) -> PrivacyFlags {
     // SAFETY: Clipboard is held open by the caller.
     let self_generated = unsafe { IsClipboardFormatAvailable(formats.diptych_ignore) } != 0;
-    let exclude_from_monitor = unsafe { IsClipboardFormatAvailable(formats.exclude_monitor) } != 0;
+    let exclude_from_monitor = unsafe { IsClipboardFormatAvailable(formats.exclude_monitor) } != 0
+        || unsafe { IsClipboardFormatAvailable(formats.viewer_ignore) } != 0;
     let history_disallowed = if unsafe { IsClipboardFormatAvailable(formats.can_include_history) } != 0
     {
         read_u32_format_locked(formats.can_include_history) == Some(0)

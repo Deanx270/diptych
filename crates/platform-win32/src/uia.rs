@@ -109,10 +109,11 @@ fn point_from_text_range(range: &IUIAutomationTextRange) -> Option<(i32, i32)> {
         }
         let lbound = SafeArrayGetLBound(raw_arr, 1).ok()?;
         let ubound = SafeArrayGetUBound(raw_arr, 1).ok()?;
-        let count = (ubound - lbound + 1) as usize;
-        if count < 4 {
+        let span = i64::from(ubound) - i64::from(lbound) + 1;
+        if !(4..=4096).contains(&span) {
             return None;
         }
+        let count = span as usize;
         let mut data_ptr = ptr::null_mut();
         SafeArrayAccessData(raw_arr, &mut data_ptr).ok()?;
         let pt = if data_ptr.is_null() {
