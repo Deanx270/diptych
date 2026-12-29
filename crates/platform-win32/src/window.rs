@@ -12,12 +12,14 @@ use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
+use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegGetValueW,
     RegOpenKeyExW, RegSetValueExW, RRF_RT_REG_DWORD,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    CreateMutexW, GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOD_ALT,
@@ -380,6 +382,14 @@ pub fn set_window_opacity(hwnd: WindowHandle, opacity_pct: u8) {
             let alpha = ((u32::from(clamped) * 255) / 100).min(255) as u8;
             SetLayeredWindowAttributes(hwnd.as_raw(), 0, alpha, LWA_ALPHA);
         }
+    }
+}
+
+/// Hints Windows to move cold unreferenced pages out of the working set when UI hides.
+pub fn trim_working_set() {
+    // SAFETY: `SetProcessWorkingSetSizeEx(-1, -1, 0)` is the documented Win32 working-set trim call.
+    unsafe {
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
     }
 }
 
