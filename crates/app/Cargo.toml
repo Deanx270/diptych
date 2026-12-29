@@ -1,6 +1,6 @@
 [package]
 name = "diptych-app"
-description = "Diptych desktop executable wiring startup, tray, IPC, worker pool, and UI"
+description = "Diptych desktop executable wiring startup, tray, worker pool, CLI, and native Direct2D UI"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,28 @@ repository.workspace = true
 [[bin]]
 name = "diptych"
 path = "src/main.rs"
+
+[dependencies]
+diptych-capture = { path = "../capture" }
+diptych-core = { path = "../core" }
+diptych-platform-win32 = { path = "../platform-win32" }
+diptych-store = { path = "../store" }
+diptych-ui = { path = "../ui" }
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.2"
+windows = { version = "0.101", features = [
+    "Win32_Graphics_Direct2D",
+] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [lints]
 workspace = true

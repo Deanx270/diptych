@@ -1,0 +1,332 @@
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use diptych_capture::{prepare_clip, synthesize_dib_from_png};
+use diptych_core::{
+    ClipId, ClipSummary, FormatId, FormatPolicy, PrivacyFlags, RawClip, RetentionPolicy,
+};
+use diptych_platform_win32::{WindowHandle, is_local_fixed_drive};
+use diptych_store::{
+    ClipStore, DeleteReport, InsertOutcome, StorageQuery, StorageSummary, StoreOptions,
+    StoredFormatMeta,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+pub const WM_APP_WORKER_DONE: u32 = WM_APP + 1;
+
+#[derive(Debug)]
+pub enum WorkerJob {
+    LoadInitialSummaries,
+    Capture {
+        raw: RawClip,
+        privacy: PrivacyFlags,
+    },
+    LoadPreview(ClipId),
+    LoadStorage(StorageQuery),
+    LoadFormatsMeta(ClipId),
+    PreparePaste {
+        id: ClipId,
+        plain_text: bool,
+        target_hwnd: WindowHandle,
+    },
+    DeleteClips(Vec<ClipId>),
+    RunRetention,
+    Shutdown,
+}
+
+#[derive(Debug)]
+pub enum WorkerEvent {
+    InitialSummaries(Vec<ClipSummary>),
+    ClipCaptured {
+        summary: ClipSummary,
+        deduplicated: bool,
+        ephemeral_warning: Option<String>,
+    },
+    PreviewLoaded {
+        id: ClipId,
+        text: Option<String>,
+        png_bytes: Option<Vec<u8>>,
+        formats: Vec<StoredFormatMeta>,
+    },
+    StorageLoaded {
+        rows: Vec<ClipSummary>,
+        summary: StorageSummary,
+    },
+    FormatsMetaLoaded {
+        id: ClipId,
+        formats: Vec<StoredFormatMeta>,
+    },
+    PasteReady {
+        target_hwnd: WindowHandle,
+        formats: Vec<(FormatId, Vec<u8>)>,
+    },
+    DeleteComplete {
+        report: DeleteReport,
+        summary: StorageSummary,
+    },
+    Status(String),
+    Error(String),
+}
+
+pub struct WorkerHandle {
+    tx: Sender<WorkerJob>,
+    rx: Receiver<WorkerEvent>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WorkerHandle {
+    pub fn spawn(
+        notify_hwnd: WindowHandle,
+        db_path: PathBuf,
+        format_policy: FormatPolicy,
+        retention_policy: RetentionPolicy,
+    ) -> Self {
+        let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
+        let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
+
+        let join = thread::spawn(move || {
+            let options = StoreOptions {
+                external_blob_threshold_bytes: format_policy.external_blob_threshold_bytes,
+                zstd_threshold_bytes: format_policy.zstd_threshold_bytes,
+                enable_mmap: is_local_fixed_drive(&db_path),
+            };
+            let mut store = match ClipStore::open(&db_path, options) {
+                Ok(store) => store,
+                Err(err) => {
+                    emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string()));
+                    return;
+                }
+            };
+
+            while let Ok(job) = job_rx.recv() {
+                match job {
+                    WorkerJob::LoadInitialSummaries => {
+                        match store.list_summaries(25_000) {
+                            Ok(list) => emit(&evt_tx, notify_hwnd, WorkerEvent::InitialSummaries(list)),
+                            Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                        }
+                    }
+                    WorkerJob::Capture { raw, privacy } => {
+                        if let Ok(prepared) = prepare_clip(raw, privacy, &format_policy) {
+                            let ephemeral_warning = (!prepared.ephemeral_paths.is_empty()).then(|| {
+                                format!(
+                                    "Temp file path copied (may disappear): {}",
+                                    prepared.ephemeral_paths[0]
+                                )
+                            });
+                            match store.insert_clip(prepared.clip) {
+                                Ok(outcome) => {
+                                    let (id, deduplicated) = match outcome {
+                                        InsertOutcome::Inserted(id) => (id, false),
+                                        InsertOutcome::Deduplicated(id) => (id, true),
+                                    };
+                                    if let Ok(list) = store.query_storage(&StorageQuery {
+                                        sort: diptych_store::StorageSort::LastUsedDesc,
+                                        limit: 1,
+                                        ..StorageQuery::default()
+                                    }) && let Some(summary) = list.into_iter().find(|s| s.id == id)
+                                    {
+                                        emit(
+                                            &evt_tx,
+                                            notify_hwnd,
+                                            WorkerEvent::ClipCaptured {
+                                                summary,
+                                                deduplicated,
+                                                ephemeral_warning,
+                                            },
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    WorkerJob::LoadPreview(id) => {
+                        let formats = store.clip_formats_meta(id).unwrap_or_default();
+                        let text = store
+                            .read_format_bytes(id, &FormatId::new(FormatId::UNICODE_TEXT))
+                            .ok()
+                            .and_then(|b| diptych_capture::decode_utf16_le_text(&b));
+                        let png_bytes = store
+                            .read_thumbnail(id)
+                            .ok()
+                            .flatten()
+                            .or_else(|| store.read_format_bytes(id, &FormatId::new(FormatId::PNG)).ok());
+                        emit(
+                            &evt_tx,
+                            notify_hwnd,
+                            WorkerEvent::PreviewLoaded {
+                                id,
+                                text,
+                                png_bytes,
+                                formats,
+                            },
+                        );
+                    }
+                    WorkerJob::LoadStorage(query) => {
+                        match (store.query_storage(&query), store.storage_summary()) {
+                            (Ok(rows), Ok(summary)) => {
+                                emit(&evt_tx, notify_hwnd, WorkerEvent::StorageLoaded { rows, summary });
+                            }
+                            (Err(err), _) | (_, Err(err)) => {
+                                emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string()));
+                            }
+                        }
+                    }
+                    WorkerJob::LoadFormatsMeta(id) => match store.clip_formats_meta(id) {
+                        Ok(formats) => {
+                            emit(&evt_tx, notify_hwnd, WorkerEvent::FormatsMetaLoaded { id, formats });
+                        }
+                        Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                    },
+                    WorkerJob::PreparePaste {
+                        id,
+                        plain_text,
+                        target_hwnd,
+                    } => {
+                        let payload = load_paste_payload(&store, id, plain_text);
+                        match payload {
+                            Ok(formats) if !formats.is_empty() => {
+                                let _ = store.touch_last_used(id, now_unix_ms());
+                                emit(
+                                    &evt_tx,
+                                    notify_hwnd,
+                                    WorkerEvent::PasteReady {
+                                        target_hwnd,
+                                        formats,
+                                    },
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err)),
+                        }
+                    }
+                    WorkerJob::DeleteClips(ids) => match store.delete_clips_batch(&ids) {
+                        Ok(report) => {
+                            let _ = store.sweep_orphans(Duration::from_secs(60));
+                            if let Ok(summary) = store.storage_summary() {
+                                emit(
+                                    &evt_tx,
+                                    notify_hwnd,
+                                    WorkerEvent::DeleteComplete { report, summary },
+                                );
+                            }
+                        }
+                        Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                    },
+                    WorkerJob::RunRetention => {
+                        if let Ok((_plan, report)) = store.run_retention(&retention_policy, now_unix_ms()) {
+                            let _ = store.sweep_orphans(Duration::from_secs(60));
+                            emit(
+                                &evt_tx,
+                                notify_hwnd,
+                                WorkerEvent::Status(format!(
+                                    "Retention removed {} clip(s)",
+                                    report.deleted_clips
+                                )),
+                            );
+                        }
+                    }
+                    WorkerJob::Shutdown => {
+                        let _ = store.sweep_orphans(Duration::from_secs(60));
+                        let _ = store.checkpoint_and_vacuum();
+                        break;
+                    }
+                }
+            }
+        });
+
+        Self {
+            tx: job_tx,
+            rx: evt_rx,
+            join: Some(join),
+        }
+    }
+
+    pub fn send(&self, job: WorkerJob) {
+        let _ = self.tx.send(job);
+    }
+
+    pub fn drain_events(&self) -> Vec<WorkerEvent> {
+        let mut out = Vec::new();
+        while let Ok(evt) = self.rx.try_recv() {
+            out.push(evt);
+        }
+        out
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.tx.send(WorkerJob::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn emit(tx: &Sender<WorkerEvent>, notify_hwnd: WindowHandle, evt: WorkerEvent) {
+    let _ = tx.send(evt);
+    if !notify_hwnd.is_null() {
+        // SAFETY: `notify_hwnd` is the app message window; `PostMessageW` is thread-safe.
+        unsafe {
+            PostMessageW(notify_hwnd.as_raw(), WM_APP_WORKER_DONE, 0, 0);
+        }
+    }
+}
+
+fn load_paste_payload(
+    store: &ClipStore,
+    id: ClipId,
+    plain_text: bool,
+) -> Result<Vec<(FormatId, Vec<u8>)>, String> {
+    if plain_text {
+        let id_fmt = FormatId::new(FormatId::UNICODE_TEXT);
+        let bytes = store
+            .read_format_bytes(id, &id_fmt)
+            .map_err(|e| e.to_string())?;
+        return Ok(vec![(id_fmt, bytes)]);
+    }
+
+    let metas = store.clip_formats_meta(id).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(metas.len() + 1);
+    let mut png_data: Option<Vec<u8>> = None;
+    let mut has_dib = false;
+
+    for meta in metas {
+        let data = store
+            .read_format_bytes(id, &meta.format)
+            .map_err(|e| e.to_string())?;
+        if meta.format.as_str() == FormatId::PNG {
+            png_data = Some(data.clone());
+        } else if matches!(meta.format.as_str(), FormatId::DIB | FormatId::DIB_V5) {
+            has_dib = true;
+        }
+        out.push((meta.format, data));
+    }
+
+    if !has_dib
+        && let Some(png) = png_data
+        && let Some(dib) = synthesize_dib_from_png(&png)
+    {
+        out.push((FormatId::new(FormatId::DIB), dib));
+    }
+
+    Ok(out)
+}
+
+#[must_use]
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
