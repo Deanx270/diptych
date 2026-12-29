@@ -8,12 +8,12 @@ use diptych_capture::{
     synthesize_dib_from_png,
 };
 use diptych_core::{
-    ClipId, ClipSummary, FormatId, FormatPolicy, PrivacyFlags, RawClip, RetentionPolicy,
+    ClipId, ClipSummary, FormatId, FormatPolicy, GroupId, PrivacyFlags, RawClip, RetentionPolicy,
 };
 use diptych_platform_win32::{WindowHandle, is_local_fixed_drive};
 use diptych_store::{
-    ClipStore, DeleteReport, InsertOutcome, StorageQuery, StorageSummary, StoreOptions,
-    StoredFormatMeta,
+    ClipStore, DeleteReport, GroupRecord, InsertOutcome, StorageQuery, StorageSummary,
+    StoreOptions, StoredFormatMeta,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -22,6 +22,21 @@ pub const WM_APP_WORKER_DONE: u32 = WM_APP + 1;
 #[derive(Debug)]
 pub enum WorkerJob {
     LoadInitialSummaries,
+    LoadGroups,
+    CreateGroup {
+        name: String,
+        parent: Option<GroupId>,
+        assign_clip: Option<ClipId>,
+    },
+    DeleteGroup(GroupId),
+    SetClipPinned {
+        id: ClipId,
+        pinned: bool,
+    },
+    SetClipGroup {
+        id: ClipId,
+        group_id: Option<GroupId>,
+    },
     Capture {
         raw: RawClip,
         privacy: PrivacyFlags,
@@ -56,6 +71,20 @@ pub enum WorkerJob {
 #[derive(Debug)]
 pub enum WorkerEvent {
     InitialSummaries(Vec<ClipSummary>),
+    GroupsLoaded(Vec<GroupRecord>),
+    GroupCreated {
+        group: GroupRecord,
+        assigned_clip: Option<ClipId>,
+    },
+    GroupDeleted(GroupId),
+    ClipPinChanged {
+        id: ClipId,
+        pinned: bool,
+    },
+    ClipGroupChanged {
+        id: ClipId,
+        group_id: Option<GroupId>,
+    },
     ClipCaptured {
         summary: ClipSummary,
         deduplicated: bool,
@@ -131,6 +160,54 @@ impl WorkerHandle {
                     WorkerJob::LoadInitialSummaries => {
                         match store.list_summaries(25_000) {
                             Ok(list) => emit(&evt_tx, notify_hwnd, WorkerEvent::InitialSummaries(list)),
+                            Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                        }
+                    }
+                    WorkerJob::LoadGroups => match store.list_groups() {
+                        Ok(groups) => emit(&evt_tx, notify_hwnd, WorkerEvent::GroupsLoaded(groups)),
+                        Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                    },
+                    WorkerJob::CreateGroup {
+                        name,
+                        parent,
+                        assign_clip,
+                    } => match store.create_group(&name, parent) {
+                        Ok(group) => {
+                            if let Some(cid) = assign_clip {
+                                let _ = store.set_clip_group(cid, Some(group.id));
+                            }
+                            emit(
+                                &evt_tx,
+                                notify_hwnd,
+                                WorkerEvent::GroupCreated { group, assigned_clip: assign_clip },
+                            );
+                        }
+                        Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                    },
+                    WorkerJob::DeleteGroup(gid) => match store.delete_group(gid) {
+                        Ok(true) => emit(&evt_tx, notify_hwnd, WorkerEvent::GroupDeleted(gid)),
+                        Ok(false) => {}
+                        Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                    },
+                    WorkerJob::SetClipPinned { id, pinned } => {
+                        match store.set_clip_pinned(id, pinned) {
+                            Ok(true) => emit(
+                                &evt_tx,
+                                notify_hwnd,
+                                WorkerEvent::ClipPinChanged { id, pinned },
+                            ),
+                            Ok(false) => {}
+                            Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                        }
+                    }
+                    WorkerJob::SetClipGroup { id, group_id } => {
+                        match store.set_clip_group(id, group_id) {
+                            Ok(true) => emit(
+                                &evt_tx,
+                                notify_hwnd,
+                                WorkerEvent::ClipGroupChanged { id, group_id },
+                            ),
+                            Ok(false) => {}
                             Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
                         }
                     }

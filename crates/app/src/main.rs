@@ -18,11 +18,11 @@ use diptych_platform_win32::{
 };
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
-    D2dResources, FilterChip, POPUP_COMPACT_WIDTH, POPUP_HEIGHT, PopupHit, PopupRow, PopupState,
-    PreviewContent, SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT, STORAGE_WIDTH, SettingsHit,
-    SettingsState, StorageHit, StorageRow, StorageState, ThemeMode, ThemePalette, apply_dwm_chrome,
-    create_bitmap_from_png, decode_png_premul_bgra, is_popup_header_drag, quick_slot_index_for_vk,
-    render_popup, render_settings, render_storage,
+    D2dResources, FilterChip, GroupPrompt, POPUP_COMPACT_WIDTH, POPUP_HEIGHT, PopupGroup, PopupHit,
+    PopupRow, PopupState, PreviewContent, SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT,
+    STORAGE_WIDTH, SettingsHit, SettingsState, StorageHit, StorageRow, StorageState, ThemeMode,
+    ThemePalette, apply_dwm_chrome, create_bitmap_from_png, decode_png_premul_bgra,
+    is_popup_header_drag, quick_slot_index_for_vk, render_popup, render_settings, render_storage,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1HwndRenderTarget};
@@ -34,7 +34,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture,
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_ESCAPE, VK_F3, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_ESCAPE, VK_F3, VK_F7, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
@@ -291,6 +291,7 @@ fn main() {
 
     let worker = WorkerHandle::spawn(msg_hwnd, db_path, policy, config.retention_policy());
     worker.send(WorkerJob::LoadInitialSummaries);
+    worker.send(WorkerJob::LoadGroups);
 
     APP.with(|cell| {
         *cell.borrow_mut() = Some(AppState {
@@ -448,7 +449,9 @@ fn active_palette(state: &AppState) -> &'static ThemePalette {
 
 fn refresh_popup_results(state: &mut AppState) {
     let effective = state.popup.effective_query();
-    let result = state.index.search(&effective, 250);
+    let result = state
+        .index
+        .search_in_group(&effective, state.popup.active_group, 250);
     if result.query.mode == SearchMode::FullText {
         state.fts_generation = state.fts_generation.wrapping_add(1);
         let query = result.query.text;
@@ -478,6 +481,7 @@ fn refresh_popup_results(state: &mut AppState) {
                 raw_size_bytes: s.raw_size_bytes,
                 age_label: format_age(now, s.last_used_at_ms),
                 pinned: s.pinned,
+                group_id: s.group_id,
             })
         })
         .collect();
@@ -619,7 +623,24 @@ fn open_settings(state: &mut AppState) {
     invalidate(state.settings_hwnd);
 }
 
+fn start_hotkey_recording(state: &mut AppState) {
+    if !state.settings.recording_hotkey {
+        unregister_global_hotkey(state.msg_hwnd, HOTKEY_ID);
+        state.settings.recording_hotkey = true;
+    }
+    update_live_hotkey_preview(state);
+}
+
+fn stop_hotkey_recording(state: &mut AppState) {
+    if state.settings.recording_hotkey {
+        state.settings.recording_hotkey = false;
+        let warn = try_register_hotkey(state.msg_hwnd, &state.active_hotkey);
+        state.hotkey_warning = warn;
+    }
+}
+
 fn save_settings(state: &mut AppState) {
+    state.settings.recording_hotkey = false;
     if let Some(candidate) = state.pending_hotkey.take() {
         unregister_global_hotkey(state.msg_hwnd, HOTKEY_ID);
         if let Some(err) = try_register_hotkey(state.msg_hwnd, &candidate) {
@@ -636,6 +657,8 @@ fn save_settings(state: &mut AppState) {
         if let Some(tray) = state.tray.as_mut() {
             let _ = tray.set_tooltip(&tray_tooltip(&state.active_hotkey, false));
         }
+    } else {
+        state.hotkey_warning = try_register_hotkey(state.msg_hwnd, &state.active_hotkey);
     }
 
     state.theme_mode = state.settings.theme;
@@ -785,14 +808,49 @@ fn hide_popup(state: &mut AppState) {
     state.popup.search_focused = false;
     state.popup.caret_visible = false;
     state.popup.hovered = None;
+    state.popup.group_prompt = None;
+    state.popup.move_picker_open = false;
     sync_caret_timer(state);
     unsafe {
         ShowWindow(state.popup_hwnd.as_raw(), SW_HIDE);
     }
 }
 
+fn open_group_prompt(state: &mut AppState, assign_clip: Option<ClipId>) {
+    state.popup.move_picker_open = false;
+    state.popup.group_prompt = Some(GroupPrompt {
+        text: String::new(),
+        assign_clip,
+    });
+    state.popup.caret_visible = true;
+    sync_caret_timer(state);
+    invalidate(state.popup_hwnd);
+}
+
+fn toggle_selected_pin(state: &mut AppState) {
+    let Some(row) = state.popup.selected_row() else {
+        return;
+    };
+    let id = row.id;
+    let next = !row.pinned;
+    if let Some(s) = state.summaries.get_mut(&id) {
+        s.pinned = next;
+    }
+    state.index.set_pinned(id, next);
+    state.worker.send(WorkerJob::SetClipPinned { id, pinned: next });
+    refresh_popup_results(state);
+    state.popup.status_hint = Some(if next {
+        "Pinned to top".to_string()
+    } else {
+        "Unpinned".to_string()
+    });
+    invalidate(state.popup_hwnd);
+}
+
 fn sync_caret_timer(state: &AppState) {
-    let active = state.popup.search_focused || state.settings.editing_excluded;
+    let active = state.popup.search_focused
+        || state.popup.group_prompt.is_some()
+        || state.settings.editing_excluded;
     // SAFETY: Installs or clears timer on the owned message window.
     unsafe {
         if active {
@@ -809,7 +867,7 @@ fn sync_caret_timer(state: &AppState) {
 }
 
 fn reset_caret_blink(state: &mut AppState) {
-    if state.popup.search_focused {
+    if state.popup.search_focused || state.popup.group_prompt.is_some() {
         state.popup.caret_visible = true;
     }
     if state.settings.editing_excluded {
@@ -951,6 +1009,76 @@ fn handle_worker_events(state: &mut AppState) {
                 state.index.rebuild(&list);
                 refresh_popup_results(state);
             }
+            WorkerEvent::GroupsLoaded(groups) => {
+                state.popup.groups = groups
+                    .into_iter()
+                    .map(|g| PopupGroup {
+                        id: g.id,
+                        name: g.name,
+                        parent: g.parent,
+                    })
+                    .collect();
+                invalidate(state.popup_hwnd);
+            }
+            WorkerEvent::GroupCreated {
+                group,
+                assigned_clip,
+            } => {
+                let name = group.name.clone();
+                state.popup.groups.push(PopupGroup {
+                    id: group.id,
+                    name: group.name,
+                    parent: group.parent,
+                });
+                if let Some(cid) = assigned_clip {
+                    if let Some(s) = state.summaries.get_mut(&cid) {
+                        s.group_id = Some(group.id);
+                    }
+                    state.index.set_group(cid, Some(group.id));
+                    state.popup.active_group = Some(group.id);
+                    state.popup.groups_open = true;
+                    state.popup.status_hint = Some(format!("Moved to {name}"));
+                } else {
+                    state.popup.groups_open = true;
+                    state.popup.status_hint = Some(format!("Created group {name}"));
+                }
+                refresh_popup_results(state);
+            }
+            WorkerEvent::GroupDeleted(gid) => {
+                let parent = state.popup.parent_of(gid);
+                state.popup.groups.retain(|g| g.id != gid);
+                for g in &mut state.popup.groups {
+                    if g.parent == Some(gid) {
+                        g.parent = parent;
+                    }
+                }
+                for s in state.summaries.values_mut() {
+                    if s.group_id == Some(gid) {
+                        s.group_id = None;
+                    }
+                }
+                state.index.clear_group(gid);
+                if state.popup.active_group == Some(gid) {
+                    state.popup.active_group = parent;
+                }
+                refresh_popup_results(state);
+                state.popup.status_hint = Some("Group removed (clips kept)".to_string());
+                invalidate(state.popup_hwnd);
+            }
+            WorkerEvent::ClipPinChanged { id, pinned } => {
+                if let Some(s) = state.summaries.get_mut(&id) {
+                    s.pinned = pinned;
+                }
+                state.index.set_pinned(id, pinned);
+                refresh_popup_results(state);
+            }
+            WorkerEvent::ClipGroupChanged { id, group_id } => {
+                if let Some(s) = state.summaries.get_mut(&id) {
+                    s.group_id = group_id;
+                }
+                state.index.set_group(id, group_id);
+                refresh_popup_results(state);
+            }
             WorkerEvent::ClipCaptured {
                 summary,
                 deduplicated,
@@ -1054,6 +1182,7 @@ fn handle_worker_events(state: &mut AppState) {
                             raw_size_bytes: s.raw_size_bytes,
                             age_label: format_age(now, s.last_used_at_ms),
                             pinned: s.pinned,
+                            group_id: s.group_id,
                         })
                     })
                     .collect();
@@ -1291,6 +1420,9 @@ unsafe extern "system" fn msg_wnd_proc(
         WM_HOTKEY => {
             if wparam as i32 == HOTKEY_ID {
                 with_app(|state| {
+                    if state.settings.recording_hotkey {
+                        return;
+                    }
                     // SAFETY: Pure visibility query on owned popup window.
                     let visible = unsafe { IsWindowVisible(state.popup_hwnd.as_raw()) } != 0;
                     if state.config.hide_on_hotkey_if_visible && visible {
@@ -1319,7 +1451,7 @@ unsafe extern "system" fn msg_wnd_proc(
                 with_app(flush_expired_deletes);
             } else if wparam == TIMER_CARET_BLINK {
                 with_app(|state| {
-                    if state.popup.search_focused {
+                    if state.popup.search_focused || state.popup.group_prompt.is_some() {
                         state.popup.caret_visible = !state.popup.caret_visible;
                         invalidate(state.popup_hwnd);
                     }
@@ -1433,9 +1565,48 @@ unsafe extern "system" fn popup_wnd_proc(
             let vk = wparam as u16;
             let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
             let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
-            with_app(|state| match vk {
+            with_app(|state| {
+                if state.popup.group_prompt.is_some() {
+                    match vk {
+                        VK_ESCAPE => {
+                            state.popup.group_prompt = None;
+                            sync_caret_timer(state);
+                            invalidate(state.popup_hwnd);
+                        }
+                        VK_BACK => {
+                            if let Some(p) = state.popup.group_prompt.as_mut() {
+                                p.text.pop();
+                            }
+                            reset_caret_blink(state);
+                            invalidate(state.popup_hwnd);
+                        }
+                        VK_RETURN => {
+                            if let Some(prompt) = state.popup.group_prompt.take() {
+                                let name = prompt.text.trim().to_string();
+                                if !name.is_empty() {
+                                    state.worker.send(WorkerJob::CreateGroup {
+                                        name,
+                                        parent: state.popup.active_group,
+                                        assign_clip: prompt.assign_clip,
+                                    });
+                                } else {
+                                    state.popup.status_hint =
+                                        Some("Group name cannot be empty".to_string());
+                                }
+                            }
+                            sync_caret_timer(state);
+                            invalidate(state.popup_hwnd);
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                match vk {
                 VK_ESCAPE => {
-                    if !state.popup.query.is_empty() {
+                    if state.popup.move_picker_open {
+                        state.popup.move_picker_open = false;
+                        invalidate(state.popup_hwnd);
+                    } else if !state.popup.query.is_empty() {
                         state.popup.query.clear();
                         state.popup.selected = 0;
                         state.popup.search_focused = true;
@@ -1446,6 +1617,34 @@ unsafe extern "system" fn popup_wnd_proc(
                     }
                 }
                 VK_F3 => toggle_preview_pane(state),
+                VK_F7 => {
+                    let assign_clip = if ctrl {
+                        None
+                    } else {
+                        state.popup.selected_row().map(|r| r.id)
+                    };
+                    open_group_prompt(state, assign_clip);
+                }
+                key if ctrl && key == u16::from(b'G') => {
+                    state.popup.groups_open = !state.popup.groups_open;
+                    state.popup.move_picker_open = false;
+                    state.popup.group_prompt = None;
+                    let (w, h) = client_size(state.popup_hwnd);
+                    state.popup.clamp_selection(w, h);
+                    queue_visible_popup_thumbs(state);
+                    invalidate(state.popup_hwnd);
+                }
+                key if ctrl && key == u16::from(b'P') => toggle_selected_pin(state),
+                key if ctrl && key == u16::from(b'M') => {
+                    if state.popup.selected_row().is_some() {
+                        state.popup.move_picker_open = !state.popup.move_picker_open;
+                        if state.popup.move_picker_open && state.popup.groups.is_empty() {
+                            state.popup.status_hint =
+                                Some("No groups yet — press F7 to create".to_string());
+                        }
+                        invalidate(state.popup_hwnd);
+                    }
+                }
                 VK_UP => {
                     let (w, h) = client_size(state.popup_hwnd);
                     state.popup.move_selection(-1, w, h);
@@ -1508,13 +1707,23 @@ unsafe extern "system" fn popup_wnd_proc(
                     invalidate(state.popup_hwnd);
                 }
                 VK_BACK => {
-                    state.popup.query.pop();
-                    state.popup.selected = 0;
-                    state.popup.search_focused = true;
-                    reset_caret_blink(state);
-                    refresh_popup_results(state);
+                    if state.popup.query.is_empty()
+                        && let Some(gid) = state.popup.active_group
+                    {
+                        state.popup.active_group = state.popup.parent_of(gid);
+                        state.popup.selected = 0;
+                        state.popup.scroll_offset = 0;
+                        refresh_popup_results(state);
+                    } else {
+                        state.popup.query.pop();
+                        state.popup.selected = 0;
+                        state.popup.search_focused = true;
+                        reset_caret_blink(state);
+                        refresh_popup_results(state);
+                    }
                 }
                 _ => {}
+                }
             });
             0
         }
@@ -1524,11 +1733,17 @@ unsafe extern "system" fn popup_wnd_proc(
                 && !ch.is_control()
             {
                 with_app(|state| {
-                    state.popup.query.push(ch);
-                    state.popup.selected = 0;
-                    state.popup.search_focused = true;
-                    reset_caret_blink(state);
-                    refresh_popup_results(state);
+                    if let Some(prompt) = state.popup.group_prompt.as_mut() {
+                        prompt.text.push(ch);
+                        reset_caret_blink(state);
+                        invalidate(state.popup_hwnd);
+                    } else {
+                        state.popup.query.push(ch);
+                        state.popup.selected = 0;
+                        state.popup.search_focused = true;
+                        reset_caret_blink(state);
+                        refresh_popup_results(state);
+                    }
                 });
             }
             0
@@ -1540,10 +1755,15 @@ unsafe extern "system" fn popup_wnd_proc(
                 with_app(|state| {
                     let (w, h) = client_size(state.popup_hwnd);
                     cursor = match state.popup.hit_test(w, h, x, y) {
-                        Some(PopupHit::SearchBox) => IDC_IBEAM,
+                        Some(PopupHit::SearchBox | PopupHit::GroupPromptInput) => IDC_IBEAM,
                         Some(
                             PopupHit::SearchClear
                             | PopupHit::FilterChip(_)
+                            | PopupHit::GroupBack
+                            | PopupHit::GroupChip(_)
+                            | PopupHit::GroupAdd
+                            | PopupHit::GroupDelete(_)
+                            | PopupHit::MoveTarget(_)
                             | PopupHit::PasteButton
                             | PopupHit::PreviewToggle
                             | PopupHit::StorageLink,
@@ -1617,6 +1837,51 @@ unsafe extern "system" fn popup_wnd_proc(
                             };
                             state.popup.selected = 0;
                             refresh_popup_results(state);
+                        }
+                        PopupHit::GroupBack => {
+                            if let Some(gid) = state.popup.active_group {
+                                state.popup.active_group = state.popup.parent_of(gid);
+                                state.popup.selected = 0;
+                                state.popup.scroll_offset = 0;
+                                refresh_popup_results(state);
+                            }
+                        }
+                        PopupHit::GroupChip(gid) => {
+                            state.popup.active_group = if state.popup.active_group == gid {
+                                None
+                            } else {
+                                gid
+                            };
+                            state.popup.selected = 0;
+                            state.popup.scroll_offset = 0;
+                            refresh_popup_results(state);
+                        }
+                        PopupHit::GroupAdd => {
+                            let assign = state.popup.selected_row().map(|r| r.id);
+                            open_group_prompt(state, assign);
+                        }
+                        PopupHit::GroupDelete(gid) => {
+                            state.worker.send(WorkerJob::DeleteGroup(gid));
+                        }
+                        PopupHit::GroupPromptInput => {
+                            reset_caret_blink(state);
+                            invalidate(state.popup_hwnd);
+                        }
+                        PopupHit::MoveTarget(gid) => {
+                            if let Some(row) = state.popup.selected_row() {
+                                let cid = row.id;
+                                state.worker.send(WorkerJob::SetClipGroup {
+                                    id: cid,
+                                    group_id: gid,
+                                });
+                                let msg = match gid.and_then(|id| state.popup.group_name(id)) {
+                                    Some(name) => format!("Moved to {name}"),
+                                    None => "Removed from group".to_string(),
+                                };
+                                state.popup.move_picker_open = false;
+                                state.popup.status_hint = Some(msg);
+                                invalidate(state.popup_hwnd);
+                            }
                         }
                         PopupHit::Row(idx) => {
                             state.popup.search_focused = true;
@@ -1945,15 +2210,15 @@ unsafe extern "system" fn settings_wnd_proc(
                 let was_recording = state.settings.recording_hotkey;
                 state.settings.editing_excluded = false;
                 state.settings.caret_visible = false;
-                state.settings.recording_hotkey = false;
-                if was_recording {
+                let clicked = state.settings.hit_test(w, h, x, y);
+                if was_recording && clicked != Some(SettingsHit::HotkeyButton) {
+                    stop_hotkey_recording(state);
                     restore_hotkey_label(state);
                 }
-                if let Some(hit) = state.settings.hit_test(w, h, x, y) {
+                if let Some(hit) = clicked {
                     match hit {
                         SettingsHit::HotkeyButton => {
-                            state.settings.recording_hotkey = true;
-                            update_live_hotkey_preview(state);
+                            start_hotkey_recording(state);
                         }
                         SettingsHit::Theme(mode) => {
                             state.settings.theme = mode;
@@ -1982,6 +2247,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             reset_caret_blink(state);
                         }
                         SettingsHit::Cancel => {
+                            stop_hotkey_recording(state);
                             state.pending_hotkey = None;
                             state.settings.hovered = None;
                             unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -2001,7 +2267,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 if state.settings.recording_hotkey {
                     handled = true;
                     if vk == VK_ESCAPE {
-                        state.settings.recording_hotkey = false;
+                        stop_hotkey_recording(state);
                         restore_hotkey_label(state);
                         invalidate(state.settings_hwnd);
                         return;
@@ -2017,7 +2283,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             });
                             state.settings.hotkey_label = label;
                             state.settings.hotkey_error = None;
-                            state.settings.recording_hotkey = false;
+                            stop_hotkey_recording(state);
                         } else {
                             state.settings.hotkey_error =
                                 Some("Use Ctrl, Shift, Alt, Win, or F1–F12".to_string());
@@ -2078,8 +2344,8 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_CLOSE => {
             with_app(|state| {
+                stop_hotkey_recording(state);
                 state.pending_hotkey = None;
-                state.settings.recording_hotkey = false;
                 state.settings.editing_excluded = false;
                 state.settings.hovered = None;
                 sync_caret_timer(state);
