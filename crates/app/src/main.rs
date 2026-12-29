@@ -11,10 +11,10 @@ use diptych_core::{ClipId, ClipSummary, SearchIndex, SearchMode, UndoQueue, form
 use diptych_platform_win32::{
     HotkeySpec, PopupAnchorMode, RegisteredFormats, SingleInstanceGuard, TrayIcon, WindowHandle,
     add_clipboard_listener, clamp_window_to_monitor, flush_ole_clipboard, format_hotkey,
-    is_system_dark_mode, parse_global_hotkey, parse_key_combo, position_popup_with_previous,
-    process_name_for_hwnd, read_clipboard_clip, register_global_hotkey, remove_clipboard_listener,
-    restore_foreground, send_ctrl_v, send_key_combo, set_autostart, to_wide_null,
-    unregister_global_hotkey, write_clipboard_formats,
+    format_modifier_prefix, is_system_dark_mode, parse_global_hotkey, parse_key_combo,
+    position_popup_with_previous, process_name_for_hwnd, read_clipboard_clip,
+    register_global_hotkey, remove_clipboard_listener, restore_foreground, send_ctrl_v,
+    send_key_combo, set_autostart, to_wide_null, unregister_global_hotkey, write_clipboard_formats,
 };
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
@@ -27,28 +27,30 @@ use diptych_ui::{
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1HwndRenderTarget};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F3, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
-    VK_SHIFT, VK_SPACE, VK_UP,
+    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_F3, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowW, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HTCAPTION, HWND_MESSAGE,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IsWindowVisible, KillTimer,
-    LoadCursorW, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
-    WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_EXITSIZEMOVE,
-    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
-    WNDCLASSEXW,
-    WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_SYSMENU,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HTCAPTION, HTCLIENT,
+    HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
+    IDI_APPLICATION, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TrackPopupMenu, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
 
 use crate::config::{AppConfig, format_excluded_apps, parse_excluded_apps};
@@ -59,7 +61,10 @@ const TRAY_ID: u32 = 1;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 2;
 const WM_APP_SHOW_POPUP: u32 = WM_APP + 3;
 const TIMER_UNDO_FLUSH: usize = 1;
+const TIMER_CARET_BLINK: usize = 2;
 const UNDO_GRACE_MS: i64 = 5_000;
+const CARET_BLINK_MS: u32 = 530;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const MAX_CACHED_THUMBS: usize = 256;
 
 const MENU_OPEN: usize = 1001;
@@ -603,6 +608,8 @@ fn open_settings(state: &mut AppState) {
         max_total_bytes: state.config.max_total_bytes,
         excluded_apps: format_excluded_apps(&state.config.excluded_apps),
         editing_excluded: false,
+        caret_visible: false,
+        hovered: None,
         config_path: state.config_path.display().to_string(),
     };
     unsafe {
@@ -651,6 +658,10 @@ fn save_settings(state: &mut AppState) {
     });
     let _ = state.config.save(&state.config_path);
     apply_theme_change(state);
+    state.settings.editing_excluded = false;
+    state.settings.recording_hotkey = false;
+    state.settings.hovered = None;
+    sync_caret_timer(state);
     unsafe {
         ShowWindow(state.settings_hwnd.as_raw(), SW_HIDE);
     }
@@ -739,6 +750,10 @@ fn show_popup(state: &mut AppState, mode: PopupAnchorMode) {
     state.popup.query.clear();
     state.popup.selected = 0;
     state.popup.scroll_offset = 0;
+    state.popup.search_focused = true;
+    state.popup.caret_visible = true;
+    state.popup.hovered = None;
+    sync_caret_timer(state);
     refresh_popup_results(state);
 
     let z_order = if state.popup.always_on_top {
@@ -767,8 +782,107 @@ fn hide_popup(state: &mut AppState) {
     state.popup.query.clear();
     state.popup.selected = 0;
     state.popup.scroll_offset = 0;
+    state.popup.search_focused = false;
+    state.popup.caret_visible = false;
+    state.popup.hovered = None;
+    sync_caret_timer(state);
     unsafe {
         ShowWindow(state.popup_hwnd.as_raw(), SW_HIDE);
+    }
+}
+
+fn sync_caret_timer(state: &AppState) {
+    let active = state.popup.search_focused || state.settings.editing_excluded;
+    // SAFETY: Installs or clears timer on the owned message window.
+    unsafe {
+        if active {
+            SetTimer(
+                state.msg_hwnd.as_raw(),
+                TIMER_CARET_BLINK,
+                CARET_BLINK_MS,
+                None,
+            );
+        } else {
+            KillTimer(state.msg_hwnd.as_raw(), TIMER_CARET_BLINK);
+        }
+    }
+}
+
+fn reset_caret_blink(state: &mut AppState) {
+    if state.popup.search_focused {
+        state.popup.caret_visible = true;
+    }
+    if state.settings.editing_excluded {
+        state.settings.caret_visible = true;
+    }
+    sync_caret_timer(state);
+}
+
+fn held_modifiers() -> u32 {
+    let mut mods = 0u32;
+    // SAFETY: `GetKeyState` queries the current thread's keyboard state.
+    unsafe {
+        if GetKeyState(i32::from(VK_CONTROL)) < 0 {
+            mods |= MOD_CONTROL;
+        }
+        if GetKeyState(i32::from(VK_SHIFT)) < 0 {
+            mods |= MOD_SHIFT;
+        }
+        if GetKeyState(i32::from(VK_MENU)) < 0 {
+            mods |= MOD_ALT;
+        }
+        if GetKeyState(i32::from(VK_LWIN)) < 0 || GetKeyState(i32::from(VK_RWIN)) < 0 {
+            mods |= MOD_WIN;
+        }
+    }
+    mods
+}
+
+fn update_live_hotkey_preview(state: &mut AppState) {
+    state.settings.hotkey_label = format_modifier_prefix(held_modifiers())
+        .unwrap_or_else(|| "Press shortcut (Esc to cancel)...".to_string());
+    state.settings.hotkey_error = None;
+}
+
+fn restore_hotkey_label(state: &mut AppState) {
+    state.settings.hotkey_label = state
+        .pending_hotkey
+        .as_ref()
+        .unwrap_or(&state.active_hotkey)
+        .label
+        .clone();
+}
+
+fn cursor_client_point(hwnd: HWND) -> (f32, f32) {
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: Valid `POINT` and window handle.
+    unsafe {
+        GetCursorPos(&mut pt);
+        ScreenToClient(hwnd, &mut pt);
+    }
+    (pt.x as f32, pt.y as f32)
+}
+
+fn set_cursor(cursor_id: *const u16) {
+    // SAFETY: Standard Win32 predefined cursor resource identifier.
+    unsafe {
+        let cursor = LoadCursorW(ptr::null_mut(), cursor_id);
+        if !cursor.is_null() {
+            SetCursor(cursor);
+        }
+    }
+}
+
+fn track_mouse_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: `cbSize` matches `TRACKMOUSEEVENT` and `hwnd` is live.
+    unsafe {
+        TrackMouseEvent(&mut tme);
     }
 }
 
@@ -1203,6 +1317,17 @@ unsafe extern "system" fn msg_wnd_proc(
         WM_TIMER => {
             if wparam == TIMER_UNDO_FLUSH {
                 with_app(flush_expired_deletes);
+            } else if wparam == TIMER_CARET_BLINK {
+                with_app(|state| {
+                    if state.popup.search_focused {
+                        state.popup.caret_visible = !state.popup.caret_visible;
+                        invalidate(state.popup_hwnd);
+                    }
+                    if state.settings.editing_excluded {
+                        state.settings.caret_visible = !state.settings.caret_visible;
+                        invalidate(state.settings_hwnd);
+                    }
+                });
             }
             0
         }
@@ -1309,7 +1434,17 @@ unsafe extern "system" fn popup_wnd_proc(
             let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
             let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
             with_app(|state| match vk {
-                VK_ESCAPE => hide_popup(state),
+                VK_ESCAPE => {
+                    if !state.popup.query.is_empty() {
+                        state.popup.query.clear();
+                        state.popup.selected = 0;
+                        state.popup.search_focused = true;
+                        reset_caret_blink(state);
+                        refresh_popup_results(state);
+                    } else {
+                        hide_popup(state);
+                    }
+                }
                 VK_F3 => toggle_preview_pane(state),
                 VK_UP => {
                     let (w, h) = client_size(state.popup_hwnd);
@@ -1375,6 +1510,8 @@ unsafe extern "system" fn popup_wnd_proc(
                 VK_BACK => {
                     state.popup.query.pop();
                     state.popup.selected = 0;
+                    state.popup.search_focused = true;
+                    reset_caret_blink(state);
                     refresh_popup_results(state);
                 }
                 _ => {}
@@ -1389,9 +1526,56 @@ unsafe extern "system" fn popup_wnd_proc(
                 with_app(|state| {
                     state.popup.query.push(ch);
                     state.popup.selected = 0;
+                    state.popup.search_focused = true;
+                    reset_caret_blink(state);
                     refresh_popup_results(state);
                 });
             }
+            0
+        }
+        WM_SETCURSOR => {
+            if (lparam as u32 & 0xffff) == HTCLIENT {
+                let (x, y) = cursor_client_point(hwnd);
+                let mut cursor = IDC_ARROW;
+                with_app(|state| {
+                    let (w, h) = client_size(state.popup_hwnd);
+                    cursor = match state.popup.hit_test(w, h, x, y) {
+                        Some(PopupHit::SearchBox) => IDC_IBEAM,
+                        Some(
+                            PopupHit::SearchClear
+                            | PopupHit::FilterChip(_)
+                            | PopupHit::PasteButton
+                            | PopupHit::PreviewToggle
+                            | PopupHit::StorageLink,
+                        ) => IDC_HAND,
+                        None if is_popup_header_drag(w, x, y) => IDC_SIZEALL,
+                        _ => IDC_ARROW,
+                    };
+                });
+                set_cursor(cursor);
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_MOUSEMOVE => {
+            track_mouse_leave(hwnd);
+            let (x, y) = lparam_point(lparam);
+            with_app(|state| {
+                let (w, h) = client_size(state.popup_hwnd);
+                let next = state.popup.hit_test(w, h, x, y);
+                if next != state.popup.hovered {
+                    state.popup.hovered = next;
+                    invalidate(state.popup_hwnd);
+                }
+            });
+            0
+        }
+        WM_MOUSELEAVE => {
+            with_app(|state| {
+                if state.popup.hovered.take().is_some() {
+                    invalidate(state.popup_hwnd);
+                }
+            });
             0
         }
         WM_MOUSEWHEEL => {
@@ -1412,7 +1596,20 @@ unsafe extern "system" fn popup_wnd_proc(
                 let (w, h) = client_size(state.popup_hwnd);
                 if let Some(hit) = state.popup.hit_test(w, h, x, y) {
                     match hit {
+                        PopupHit::SearchBox => {
+                            state.popup.search_focused = true;
+                            reset_caret_blink(state);
+                            invalidate(state.popup_hwnd);
+                        }
+                        PopupHit::SearchClear => {
+                            state.popup.query.clear();
+                            state.popup.selected = 0;
+                            state.popup.search_focused = true;
+                            reset_caret_blink(state);
+                            refresh_popup_results(state);
+                        }
                         PopupHit::FilterChip(chip) => {
+                            state.popup.search_focused = true;
                             state.popup.chip = if state.popup.chip == chip {
                                 FilterChip::All
                             } else {
@@ -1422,6 +1619,7 @@ unsafe extern "system" fn popup_wnd_proc(
                             refresh_popup_results(state);
                         }
                         PopupHit::Row(idx) => {
+                            state.popup.search_focused = true;
                             state.popup.selected = idx;
                             request_selected_preview(state);
                             invalidate(state.popup_hwnd);
@@ -1549,6 +1747,42 @@ unsafe extern "system" fn storage_wnd_proc(
             });
             0
         }
+        WM_SETCURSOR => {
+            if (lparam as u32 & 0xffff) == HTCLIENT {
+                let (x, y) = cursor_client_point(hwnd);
+                let mut cursor = IDC_ARROW;
+                with_app(|state| {
+                    let (w, h) = client_size(state.storage_hwnd);
+                    if state.storage.hit_test(w, h, x, y).is_some() {
+                        cursor = IDC_HAND;
+                    }
+                });
+                set_cursor(cursor);
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_MOUSEMOVE => {
+            track_mouse_leave(hwnd);
+            let (x, y) = lparam_point(lparam);
+            with_app(|state| {
+                let (w, h) = client_size(state.storage_hwnd);
+                let next = state.storage.hit_test(w, h, x, y);
+                if next != state.storage.hovered {
+                    state.storage.hovered = next;
+                    invalidate(state.storage_hwnd);
+                }
+            });
+            0
+        }
+        WM_MOUSELEAVE => {
+            with_app(|state| {
+                if state.storage.hovered.take().is_some() {
+                    invalidate(state.storage_hwnd);
+                }
+            });
+            0
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
             with_app(|state| {
@@ -1666,17 +1900,60 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             0
         }
+        WM_SETCURSOR => {
+            if (lparam as u32 & 0xffff) == HTCLIENT {
+                let (x, y) = cursor_client_point(hwnd);
+                let mut cursor = IDC_ARROW;
+                with_app(|state| {
+                    let (w, h) = client_size(state.settings_hwnd);
+                    cursor = match state.settings.hit_test(w, h, x, y) {
+                        Some(SettingsHit::ExcludedAppsInput) => IDC_IBEAM,
+                        Some(_) => IDC_HAND,
+                        None => IDC_ARROW,
+                    };
+                });
+                set_cursor(cursor);
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_MOUSEMOVE => {
+            track_mouse_leave(hwnd);
+            let (x, y) = lparam_point(lparam);
+            with_app(|state| {
+                let (w, h) = client_size(state.settings_hwnd);
+                let next = state.settings.hit_test(w, h, x, y);
+                if next != state.settings.hovered {
+                    state.settings.hovered = next;
+                    invalidate(state.settings_hwnd);
+                }
+            });
+            0
+        }
+        WM_MOUSELEAVE => {
+            with_app(|state| {
+                if state.settings.hovered.take().is_some() {
+                    invalidate(state.settings_hwnd);
+                }
+            });
+            0
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
             with_app(|state| {
                 let (w, h) = client_size(state.settings_hwnd);
+                let was_recording = state.settings.recording_hotkey;
                 state.settings.editing_excluded = false;
+                state.settings.caret_visible = false;
                 state.settings.recording_hotkey = false;
+                if was_recording {
+                    restore_hotkey_label(state);
+                }
                 if let Some(hit) = state.settings.hit_test(w, h, x, y) {
                     match hit {
                         SettingsHit::HotkeyButton => {
                             state.settings.recording_hotkey = true;
-                            state.settings.hotkey_error = None;
+                            update_live_hotkey_preview(state);
                         }
                         SettingsHit::Theme(mode) => {
                             state.settings.theme = mode;
@@ -1702,14 +1979,17 @@ unsafe extern "system" fn settings_wnd_proc(
                         SettingsHit::CycleMaxBytes => state.settings.cycle_max_bytes(),
                         SettingsHit::ExcludedAppsInput => {
                             state.settings.editing_excluded = true;
+                            reset_caret_blink(state);
                         }
                         SettingsHit::Cancel => {
                             state.pending_hotkey = None;
+                            state.settings.hovered = None;
                             unsafe { ShowWindow(hwnd, SW_HIDE) };
                         }
                         SettingsHit::Save => save_settings(state),
                     }
                 }
+                sync_caret_timer(state);
                 invalidate(state.settings_hwnd);
             });
             0
@@ -1722,25 +2002,11 @@ unsafe extern "system" fn settings_wnd_proc(
                     handled = true;
                     if vk == VK_ESCAPE {
                         state.settings.recording_hotkey = false;
+                        restore_hotkey_label(state);
                         invalidate(state.settings_hwnd);
                         return;
                     }
-                    let mut mods = 0u32;
-                    unsafe {
-                        if GetKeyState(i32::from(VK_CONTROL)) < 0 {
-                            mods |= MOD_CONTROL;
-                        }
-                        if GetKeyState(i32::from(VK_SHIFT)) < 0 {
-                            mods |= MOD_SHIFT;
-                        }
-                        if GetKeyState(i32::from(VK_MENU)) < 0 {
-                            mods |= MOD_ALT;
-                        }
-                        if GetKeyState(i32::from(VK_LWIN)) < 0 || GetKeyState(i32::from(VK_RWIN)) < 0
-                        {
-                            mods |= MOD_WIN;
-                        }
-                    }
+                    let mods = held_modifiers();
                     if let Some(label) = format_hotkey(mods, vk) {
                         let is_fn_key = (0x70..=0x7B).contains(&vk);
                         if mods != 0 || is_fn_key {
@@ -1756,16 +2022,37 @@ unsafe extern "system" fn settings_wnd_proc(
                             state.settings.hotkey_error =
                                 Some("Use Ctrl, Shift, Alt, Win, or F1–F12".to_string());
                         }
+                    } else {
+                        update_live_hotkey_preview(state);
                     }
                     invalidate(state.settings_hwnd);
                 } else if msg == WM_KEYDOWN && state.settings.editing_excluded && vk == VK_BACK {
                     handled = true;
                     state.settings.excluded_apps.pop();
+                    reset_caret_blink(state);
                     invalidate(state.settings_hwnd);
                 } else if msg == WM_KEYDOWN && vk == VK_ESCAPE {
                     handled = true;
                     state.pending_hotkey = None;
+                    state.settings.editing_excluded = false;
+                    state.settings.hovered = None;
+                    sync_caret_timer(state);
                     unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+            });
+            if handled {
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            let mut handled = false;
+            with_app(|state| {
+                if state.settings.recording_hotkey {
+                    handled = true;
+                    update_live_hotkey_preview(state);
+                    invalidate(state.settings_hwnd);
                 }
             });
             if handled {
@@ -1782,6 +2069,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 with_app(|state| {
                     if state.settings.editing_excluded && !state.settings.recording_hotkey {
                         state.settings.excluded_apps.push(ch);
+                        reset_caret_blink(state);
                         invalidate(state.settings_hwnd);
                     }
                 });
@@ -1791,6 +2079,10 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_CLOSE => {
             with_app(|state| {
                 state.pending_hotkey = None;
+                state.settings.recording_hotkey = false;
+                state.settings.editing_excluded = false;
+                state.settings.hovered = None;
+                sync_caret_timer(state);
             });
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             0
