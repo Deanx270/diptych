@@ -264,6 +264,7 @@ pub struct PopupState {
     pub rows: Vec<PopupRow>,
     pub thumb_dims: HashMap<ClipId, (u32, u32)>,
     pub selected: usize,
+    pub selection_anchor: Option<usize>,
     pub multi_selected: HashSet<ClipId>,
     pub scroll_offset: usize,
     pub wheel_accum: i32,
@@ -485,23 +486,57 @@ impl PopupState {
             self.multi_selected.insert(id);
         }
         self.selected = idx;
+        self.selection_anchor = Some(idx);
+    }
+
+    /// Selects the inclusive row range from the active anchor to `idx` (`Shift+Click` / `Shift+Arrows`).
+    pub fn select_range_to(&mut self, idx: usize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let target = idx.min(self.rows.len() - 1);
+        let anchor = self
+            .selection_anchor
+            .unwrap_or(self.selected)
+            .min(self.rows.len() - 1);
+        self.selection_anchor = Some(anchor);
+        self.multi_selected.clear();
+        let (lo, hi) = if anchor <= target {
+            (anchor, target)
+        } else {
+            (target, anchor)
+        };
+        for row in &self.rows[lo..=hi] {
+            self.multi_selected.insert(row.id);
+        }
+        self.selected = target;
+    }
+
+    pub fn select_all(&mut self) {
+        self.multi_selected.clear();
+        for row in &self.rows {
+            self.multi_selected.insert(row.id);
+        }
+        if !self.rows.is_empty() {
+            self.selection_anchor = Some(0);
+        }
     }
 
     pub fn extend_selection(&mut self, delta: isize, width: f32, height: f32) {
         if self.rows.is_empty() {
             return;
         }
-        if let Some(cur) = self.selected_row().map(|r| r.id) {
-            self.multi_selected.insert(cur);
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(self.selected);
         }
-        self.move_selection(delta, width, height);
-        if let Some(next) = self.selected_row().map(|r| r.id) {
-            self.multi_selected.insert(next);
-        }
+        let next = (self.selected as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize;
+        self.select_range_to(next);
+        self.clamp_selection(width, height);
     }
 
     pub fn clear_multi_select(&mut self) {
         self.multi_selected.clear();
+        self.selection_anchor = None;
     }
 
     #[must_use]
@@ -901,6 +936,7 @@ pub struct StorageState {
     pub caret_visible: bool,
     pub rows: Vec<StorageRow>,
     pub selected: HashSet<ClipId>,
+    pub selection_anchor: Option<usize>,
     pub expanded: Option<ClipId>,
     pub expanded_detail: String,
     pub sqlite_bytes: u64,
@@ -933,6 +969,23 @@ impl StorageState {
     pub fn toggle_select(&mut self, id: ClipId) {
         if !self.selected.remove(&id) {
             self.selected.insert(id);
+        }
+        self.selection_anchor = self.rows.iter().position(|r| r.id == id);
+    }
+
+    pub fn select_range_to(&mut self, id: ClipId) {
+        let Some(target) = self.rows.iter().position(|r| r.id == id) else {
+            return;
+        };
+        let anchor = self.selection_anchor.unwrap_or(target).min(self.rows.len() - 1);
+        self.selection_anchor = Some(anchor);
+        let (lo, hi) = if anchor <= target {
+            (anchor, target)
+        } else {
+            (target, anchor)
+        };
+        for row in &self.rows[lo..=hi] {
+            self.selected.insert(row.id);
         }
     }
 
@@ -1159,6 +1212,21 @@ pub fn storage_search_rect(width: f32) -> RectF {
 pub fn storage_search_clear_rect(width: f32) -> RectF {
     let sr = storage_search_rect(width);
     RectF::new(sr.right - 22.0, sr.top + 2.0, sr.right - 2.0, sr.bottom - 2.0)
+}
+
+pub const COMPARE_WIDTH: f32 = 600.0;
+pub const COMPARE_HEIGHT: f32 = 440.0;
+pub const COMPARE_HEADER_HEIGHT: f32 = 46.0;
+pub const COMPARE_LINE_HEIGHT: f32 = 20.0;
+
+#[derive(Debug, Clone, Default)]
+pub struct CompareState {
+    pub left_label: String,
+    pub right_label: String,
+    pub lines: Vec<crate::diff::DiffLine>,
+    pub added: usize,
+    pub removed: usize,
+    pub scroll_px: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1576,14 +1644,22 @@ mod tests {
                 row(1, ClipKind::Text, 10),
                 row(2, ClipKind::Text, 10),
                 row(3, ClipKind::Text, 10),
+                row(4, ClipKind::Text, 10),
             ],
-            selected: 0,
+            selected: 1,
             ..PopupState::default()
         };
+        state.select_range_to(3);
+        assert_eq!(state.selected_ids(), vec![ClipId(2), ClipId(3), ClipId(4)]);
+        state.select_range_to(0);
+        assert_eq!(state.selected_ids(), vec![ClipId(1), ClipId(2)]);
+        state.clear_multi_select();
+        assert_eq!(state.selected_ids(), vec![ClipId(1)]);
+
         state.toggle_multi_select(2);
         assert_eq!(state.selected_ids(), vec![ClipId(1), ClipId(3)]);
-        state.clear_multi_select();
-        assert_eq!(state.selected_ids(), vec![ClipId(3)]);
+        state.select_all();
+        assert_eq!(state.selected_ids().len(), 4);
     }
 
     #[test]

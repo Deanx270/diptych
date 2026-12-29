@@ -10,8 +10,9 @@ use crate::d2d::{
     D2dResources, TextAlign, TextStyle, colorf, create_bitmap_from_png, d2d_rect, draw_line,
     draw_text, fill_rect, fill_round, measure_text_width, pop_clip, push_clip, stroke_round,
 };
+use crate::diff::DiffKind;
 use crate::state::{
-    FilterChip, POPUP_FOOTER_HEIGHT, POPUP_GROUP_BAR_HEIGHT, POPUP_HEADER_HEIGHT,
+    COMPARE_HEADER_HEIGHT, COMPARE_LINE_HEIGHT, CompareState, FilterChip, POPUP_FOOTER_HEIGHT, POPUP_GROUP_BAR_HEIGHT, POPUP_HEADER_HEIGHT,
     POPUP_SLOT_GUTTER, POPUP_TEXT_ROW_DOUBLE, PROPERTIES_FOOTER_HEIGHT, PROPERTIES_HEADER_HEIGHT,
     PopupHit, PopupState, PreviewContent, PropertiesHit, PropertiesState, RectF,
     SETTINGS_FOOTER_HEIGHT, SETTINGS_HEADER_HEIGHT, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT,
@@ -1920,6 +1921,108 @@ pub fn render_properties(
         TextAlign::Center,
         palette.on_accent,
     );
+
+    unsafe {
+        let _ = target.EndDraw(None, None);
+    }
+}
+
+pub fn render_compare(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &CompareState,
+    width: f32,
+    height: f32,
+) {
+    let clear = colorf(palette.bg_surface);
+    // SAFETY: Caller invokes `render_compare` on a live render target before presenting.
+    unsafe {
+        target.BeginDraw();
+        target.Clear(Some(&clear));
+    }
+
+    fill_rect(
+        target,
+        RectF::new(0.0, 0.0, width, COMPARE_HEADER_HEIGHT),
+        palette.bg_elevated,
+    );
+    draw_line(
+        target,
+        0.0,
+        COMPARE_HEADER_HEIGHT,
+        width,
+        COMPARE_HEADER_HEIGHT,
+        palette.border_subtle,
+    );
+    draw_text(
+        target,
+        res,
+        &format!("{}  vs  {}", state.left_label, state.right_label),
+        RectF::new(spacing::LG, 0.0, width - 140.0, COMPARE_HEADER_HEIGHT),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    draw_text(
+        target,
+        res,
+        &format!("+{}  −{}", state.added, state.removed),
+        RectF::new(width - 130.0, 0.0, width - spacing::LG, COMPARE_HEADER_HEIGHT),
+        TextStyle::Meta,
+        TextAlign::Trailing,
+        palette.text_secondary,
+    );
+
+    let body = RectF::new(0.0, COMPARE_HEADER_HEIGHT, width, height);
+    if state.lines.is_empty() {
+        draw_text(
+            target,
+            res,
+            "Select two text clips and press Alt+D to compare.",
+            body,
+            TextStyle::Body,
+            TextAlign::Center,
+            palette.text_muted,
+        );
+    } else {
+        push_clip(target, body);
+        let mut y = body.top - state.scroll_px;
+        for line in &state.lines {
+            let bottom = y + COMPARE_LINE_HEIGHT;
+            if bottom >= body.top && y <= body.bottom {
+                let row = RectF::new(0.0, y, width, bottom);
+                let (bg, fg, prefix) = match line.kind {
+                    DiffKind::Same => (None, palette.text_secondary, " "),
+                    DiffKind::Added => (Some(palette.success_tint), palette.success, "+"),
+                    DiffKind::Removed => (Some(palette.danger_tint), palette.danger, "−"),
+                };
+                if let Some(fill) = bg {
+                    fill_rect(target, row, fill);
+                }
+                draw_text(
+                    target,
+                    res,
+                    prefix,
+                    RectF::new(spacing::SM, y, spacing::SM + 16.0, bottom),
+                    TextStyle::Mono,
+                    TextAlign::Center,
+                    fg,
+                );
+                draw_text(
+                    target,
+                    res,
+                    &line.text,
+                    RectF::new(spacing::SM + 20.0, y, width - spacing::SM, bottom),
+                    TextStyle::Mono,
+                    TextAlign::Leading,
+                    fg,
+                );
+            }
+            y = bottom;
+        }
+        pop_clip(target);
+    }
 
     unsafe {
         let _ = target.EndDraw(None, None);
