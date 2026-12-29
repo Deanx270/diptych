@@ -50,6 +50,16 @@ impl BlobStore {
         bytes: &[u8],
         codec: StoredCodec,
     ) -> Result<String, StoreError> {
+        self.write_bytes_with_sync(hash, bytes, codec, true)
+    }
+
+    pub fn write_bytes_with_sync(
+        &self,
+        hash: ContentHash,
+        bytes: &[u8],
+        codec: StoredCodec,
+        sync_file: bool,
+    ) -> Result<String, StoreError> {
         let rel = external_rel_path(hash, codec);
         let dest = self.root.join(&rel);
         if dest.exists() {
@@ -64,7 +74,9 @@ impl BlobStore {
         let write_result = (|| -> io::Result<()> {
             let mut file = File::create(&tmp)?;
             file.write_all(bytes)?;
-            file.sync_data()?;
+            if sync_file {
+                file.sync_data()?;
+            }
             drop(file);
             commit_atomic(&tmp, &dest)
         })();

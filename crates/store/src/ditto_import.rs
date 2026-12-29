@@ -4,7 +4,7 @@ use std::path::Path;
 use diptych_core::{FormatId, FormatPolicy, classify_clip};
 use rusqlite::{Connection, OpenFlags};
 
-use crate::db::{ClipStore, InsertOutcome, NewClip, NewFormat};
+use crate::db::{ClipStore, NewClip, NewFormat};
 use crate::error::StoreError;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -210,6 +210,25 @@ pub fn import_ditto_db(
     )?;
     let total = main_rows.len();
     let mut report = DittoImportReport::default();
+    let mut batch: Vec<NewClip> = Vec::with_capacity(100);
+    let flush_batch = |target: &mut ClipStore,
+                           batch: &mut Vec<NewClip>,
+                           report: &mut DittoImportReport,
+                           parent_fallback: i64| {
+        if batch.is_empty() {
+            return;
+        }
+        let chunk = std::mem::take(batch);
+        match target.insert_clips_batch(chunk) {
+            Ok((ins, dup)) => {
+                report.imported += ins;
+                report.deduplicated += dup;
+            }
+            Err(err) => {
+                report.warnings.push(format!("batch near clip {parent_fallback} failed: {err}"));
+            }
+        }
+    };
 
     for (idx, (parent_id, raw_created, raw_last_used, fallback_text, pinned)) in
         main_rows.into_iter().enumerate()
@@ -328,18 +347,11 @@ pub fn import_ditto_db(
             thumbnail_bytes: None,
         };
 
-        match target.insert_clip(new_clip) {
-            Ok(InsertOutcome::Inserted(_)) => report.imported += 1,
-            Ok(InsertOutcome::Deduplicated(_)) => report.deduplicated += 1,
-            Err(err) => {
-                report.skipped += 1;
-                report
-                    .warnings
-                    .push(format!("clip {parent_id} skipped: {err}"));
-            }
-        }
-
+        batch.push(new_clip);
         let processed = idx + 1;
+        if batch.len() >= 100 || processed == total {
+            flush_batch(target, &mut batch, &mut report, parent_id);
+        }
         if let Some(cb) = callbacks.on_progress
             && (processed.is_multiple_of(25) || processed == total)
         {
@@ -354,6 +366,8 @@ pub fn import_ditto_db(
         }
     }
 
+    flush_batch(target, &mut batch, &mut report, 0);
+    let _ = target.checkpoint_and_vacuum();
     let summary = target.storage_summary()?;
     report.sqlite_bytes = summary.sqlite_bytes;
     report.external_bytes = summary.external_blob_bytes;

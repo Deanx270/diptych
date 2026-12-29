@@ -168,135 +168,33 @@ impl ClipStore {
         if clip.formats.is_empty() {
             return Err(StoreError::InvalidData("clip has no formats".to_string()));
         }
-
-        let mut format_digests = Vec::with_capacity(clip.formats.len());
-        let mut raw_total = 0u64;
-        for fmt in &clip.formats {
-            let digest = hash_bytes(&fmt.raw_bytes);
-            raw_total = raw_total.saturating_add(fmt.raw_bytes.len() as u64);
-            format_digests.push((fmt.format.clone(), digest));
-        }
-        let clip_hash = hash_canonical_formats(&format_digests);
-
-        let existing_id: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT id FROM clips WHERE hash = ?1",
-                [clip_hash.as_bytes()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(id) = existing_id {
-            self.conn.execute(
-                "UPDATE clips SET last_used_at = MAX(last_used_at, ?1) WHERE id = ?2",
-                params![clip.last_used_at_ms, id],
-            )?;
-            return Ok(InsertOutcome::Deduplicated(ClipId(id)));
-        }
-
-        let mut staged_blobs = Vec::with_capacity(clip.formats.len());
-        let mut stored_total = 0u64;
-        for (fmt, (_, raw_hash)) in clip.formats.iter().zip(format_digests.iter()) {
-            let (payload, codec) =
-                if fmt.allow_zstd && fmt.raw_bytes.len() as u64 >= self.options.zstd_threshold_bytes {
-                    encode_if_smaller(&fmt.raw_bytes)
-                } else {
-                    (fmt.raw_bytes.clone(), StoredCodec::Raw)
-                };
-            let stored_size = payload.len() as u64;
-            stored_total = stored_total.saturating_add(stored_size);
-
-            let ext_path = if stored_size > self.options.external_blob_threshold_bytes {
-                Some(self.blobs.write_bytes(*raw_hash, &payload, codec)?)
-            } else {
-                None
-            };
-
-            staged_blobs.push((fmt.format.clone(), *raw_hash, stored_size, codec, payload, ext_path));
-        }
-
-        let staged_thumb = match clip.thumbnail_bytes {
-            Some(bytes) if !bytes.is_empty() => {
-                let hash = hash_bytes(&bytes);
-                let size = bytes.len() as u64;
-                let ext = if size > self.options.external_blob_threshold_bytes {
-                    Some(self.blobs.write_bytes(hash, &bytes, StoredCodec::Raw)?)
-                } else {
-                    None
-                };
-                Some((hash, size, bytes, ext))
-            }
-            _ => None,
-        };
-
-        let preview = make_preview(&clip.preview, PREVIEW_MAX_CHARS);
+        let staged = stage_clip_blobs(clip, &self.blobs, &self.options, true)?;
         let tx = self.conn.transaction()?;
-
-        let thumb_id: Option<i64> = if let Some((hash, size, bytes, ext)) = staged_thumb {
-            Some(upsert_blob(
-                &tx,
-                hash,
-                size,
-                StoredCodec::Raw,
-                ext.as_deref(),
-                if ext.is_none() { Some(&bytes) } else { None },
-            )?)
-        } else {
-            None
-        };
-
-        tx.execute(
-            "INSERT INTO clips (
-                created_at, last_used_at, preview, source_app, kind,
-                total_size, raw_size, hash, pinned, group_id, thumb_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                clip.created_at_ms,
-                clip.last_used_at_ms,
-                preview,
-                clip.source_app,
-                clip.kind as i64,
-                stored_total as i64,
-                raw_total as i64,
-                clip_hash.as_bytes(),
-                i64::from(clip.pinned),
-                clip.group_id.map(|g| g.0),
-                thumb_id,
-            ],
-        )?;
-        let clip_id = tx.last_insert_rowid();
-
-        for (format, hash, size, codec, payload, ext_path) in staged_blobs {
-            let blob_id = upsert_blob(
-                &tx,
-                hash,
-                size,
-                codec,
-                ext_path.as_deref(),
-                if ext_path.is_none() { Some(&payload) } else { None },
-            )?;
-            tx.execute(
-                "INSERT INTO clip_formats (clip_id, format, blob_id) VALUES (?1, ?2, ?3)",
-                params![clip_id, format.as_str(), blob_id],
-            )?;
-        }
-
-        tx.execute(
-            "INSERT INTO clips_fts (rowid, preview) VALUES (?1, ?2)",
-            params![clip_id, preview],
-        )?;
-        if let Some(full_text) = clip.full_text.as_deref()
-            && !full_text.is_empty()
-        {
-            let bounded = truncate_utf8(full_text, MAX_FTS_TEXT_BYTES);
-            tx.execute(
-                "INSERT INTO clips_text_fts (rowid, full_text) VALUES (?1, ?2)",
-                params![clip_id, bounded],
-            )?;
-        }
-
+        let outcome = insert_staged_in_tx(&tx, staged)?;
         tx.commit()?;
-        Ok(InsertOutcome::Inserted(ClipId(clip_id)))
+        Ok(outcome)
+    }
+
+    /// Inserts a batch of clips in one transaction with deferred per-blob `sync_data` for bulk imports.
+    pub fn insert_clips_batch(&mut self, clips: Vec<NewClip>) -> Result<(usize, usize), StoreError> {
+        let mut staged_all = Vec::with_capacity(clips.len());
+        for clip in clips {
+            if clip.formats.is_empty() {
+                continue;
+            }
+            staged_all.push(stage_clip_blobs(clip, &self.blobs, &self.options, false)?);
+        }
+        let tx = self.conn.transaction()?;
+        let mut inserted = 0usize;
+        let mut deduplicated = 0usize;
+        for staged in staged_all {
+            match insert_staged_in_tx(&tx, staged)? {
+                InsertOutcome::Inserted(_) => inserted += 1,
+                InsertOutcome::Deduplicated(_) => deduplicated += 1,
+            }
+        }
+        tx.commit()?;
+        Ok((inserted, deduplicated))
     }
 
     pub fn list_summaries(&self, limit: usize) -> Result<Vec<ClipSummary>, StoreError> {
@@ -506,6 +404,18 @@ impl ClipStore {
             params![i64::from(pinned), clip_id.0],
         )?;
         Ok(updated > 0)
+    }
+
+    /// Deletes unpinned, ungrouped clips that were never pasted or re-copied after creation.
+    pub fn delete_unused_clips(&mut self) -> Result<DeleteReport, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM clips WHERE pinned = 0 AND group_id IS NULL AND last_used_at <= created_at",
+        )?;
+        let ids: Vec<ClipId> = stmt
+            .query_map([], |r| Ok(ClipId(r.get(0)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        self.delete_clips_batch(&ids)
     }
 
     pub fn touch_last_used(
@@ -952,6 +862,166 @@ fn escape_like(input: &str) -> String {
         .replace('_', "\\_")
 }
 
+type StagedFormat = (FormatId, ContentHash, u64, StoredCodec, Vec<u8>, Option<String>);
+type StagedThumb = (ContentHash, u64, Vec<u8>, Option<String>);
+
+struct StagedClip {
+    clip: NewClip,
+    clip_hash: ContentHash,
+    raw_total: u64,
+    stored_total: u64,
+    preview: String,
+    formats: Vec<StagedFormat>,
+    thumb: Option<StagedThumb>,
+}
+
+fn stage_clip_blobs(
+    clip: NewClip,
+    blobs: &BlobStore,
+    options: &StoreOptions,
+    sync_blobs: bool,
+) -> Result<StagedClip, StoreError> {
+    let mut format_digests = Vec::with_capacity(clip.formats.len());
+    let mut raw_total = 0u64;
+    for fmt in &clip.formats {
+        let digest = hash_bytes(&fmt.raw_bytes);
+        raw_total = raw_total.saturating_add(fmt.raw_bytes.len() as u64);
+        format_digests.push((fmt.format.clone(), digest));
+    }
+    let clip_hash = hash_canonical_formats(&format_digests);
+
+    let mut staged_blobs = Vec::with_capacity(clip.formats.len());
+    let mut stored_total = 0u64;
+    for (fmt, (_, raw_hash)) in clip.formats.iter().zip(format_digests.iter()) {
+        let (payload, codec) =
+            if fmt.allow_zstd && fmt.raw_bytes.len() as u64 >= options.zstd_threshold_bytes {
+                encode_if_smaller(&fmt.raw_bytes)
+            } else {
+                (fmt.raw_bytes.clone(), StoredCodec::Raw)
+            };
+        let stored_size = payload.len() as u64;
+        stored_total = stored_total.saturating_add(stored_size);
+
+        let ext_path = if stored_size > options.external_blob_threshold_bytes {
+            Some(blobs.write_bytes_with_sync(*raw_hash, &payload, codec, sync_blobs)?)
+        } else {
+            None
+        };
+
+        staged_blobs.push((fmt.format.clone(), *raw_hash, stored_size, codec, payload, ext_path));
+    }
+
+    let thumb = match clip.thumbnail_bytes.as_deref() {
+        Some(bytes) if !bytes.is_empty() => {
+            let hash = hash_bytes(bytes);
+            let size = bytes.len() as u64;
+            let ext = if size > options.external_blob_threshold_bytes {
+                Some(blobs.write_bytes_with_sync(hash, bytes, StoredCodec::Raw, sync_blobs)?)
+            } else {
+                None
+            };
+            Some((hash, size, bytes.to_vec(), ext))
+        }
+        _ => None,
+    };
+
+    let preview = make_preview(&clip.preview, PREVIEW_MAX_CHARS);
+    Ok(StagedClip {
+        clip,
+        clip_hash,
+        raw_total,
+        stored_total,
+        preview,
+        formats: staged_blobs,
+        thumb,
+    })
+}
+
+fn insert_staged_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    staged: StagedClip,
+) -> Result<InsertOutcome, StoreError> {
+    let existing_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM clips WHERE hash = ?1",
+            [staged.clip_hash.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing_id {
+        tx.execute(
+            "UPDATE clips SET last_used_at = MAX(last_used_at, ?1) WHERE id = ?2",
+            params![staged.clip.last_used_at_ms, id],
+        )?;
+        return Ok(InsertOutcome::Deduplicated(ClipId(id)));
+    }
+
+    let thumb_id: Option<i64> = if let Some((hash, size, bytes, ext)) = staged.thumb {
+        Some(upsert_blob(
+            tx,
+            hash,
+            size,
+            StoredCodec::Raw,
+            ext.as_deref(),
+            if ext.is_none() { Some(&bytes) } else { None },
+        )?)
+    } else {
+        None
+    };
+
+    tx.execute(
+        "INSERT INTO clips (
+            created_at, last_used_at, preview, source_app, kind,
+            total_size, raw_size, hash, pinned, group_id, thumb_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            staged.clip.created_at_ms,
+            staged.clip.last_used_at_ms,
+            staged.preview,
+            staged.clip.source_app,
+            staged.clip.kind as i64,
+            staged.stored_total as i64,
+            staged.raw_total as i64,
+            staged.clip_hash.as_bytes(),
+            i64::from(staged.clip.pinned),
+            staged.clip.group_id.map(|g| g.0),
+            thumb_id,
+        ],
+    )?;
+    let clip_id = tx.last_insert_rowid();
+
+    for (fmt, hash, size, codec, payload, ext_path) in staged.formats {
+        let blob_id = upsert_blob(
+            tx,
+            hash,
+            size,
+            codec,
+            ext_path.as_deref(),
+            if ext_path.is_none() { Some(&payload) } else { None },
+        )?;
+        tx.execute(
+            "INSERT INTO clip_formats (clip_id, format, blob_id) VALUES (?1, ?2, ?3)",
+            params![clip_id, fmt.as_str(), blob_id],
+        )?;
+    }
+
+    tx.execute(
+        "INSERT INTO clips_fts (rowid, preview) VALUES (?1, ?2)",
+        params![clip_id, staged.preview],
+    )?;
+    if let Some(full_text) = staged.clip.full_text.as_deref()
+        && !full_text.is_empty()
+    {
+        let bounded = truncate_utf8(full_text, MAX_FTS_TEXT_BYTES);
+        tx.execute(
+            "INSERT INTO clips_text_fts (rowid, full_text) VALUES (?1, ?2)",
+            params![clip_id, bounded],
+        )?;
+    }
+
+    Ok(InsertOutcome::Inserted(ClipId(clip_id)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,5 +1303,40 @@ mod tests {
         assert_eq!(updated.preview, "updated snippet text");
         let fts_hits = store.search_full_text("updated snippet", 10).unwrap();
         assert_eq!(fts_hits, vec![id]);
+    }
+
+    #[test]
+    fn batch_insert_and_delete_unused_preserve_pinned_and_used_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ClipStore::open(dir.path().join("diptych.db"), StoreOptions::default()).unwrap();
+        let (ins, dup) = store
+            .insert_clips_batch(vec![
+                text_clip("unused", 10, false),
+                text_clip("pinned unused", 10, true),
+                text_clip("unused", 10, false),
+                text_clip("used later", 10, false),
+            ])
+            .unwrap();
+        assert_eq!((ins, dup), (3, 1));
+        let used_id = store
+            .list_summaries(10)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.preview == "used later")
+            .unwrap()
+            .id;
+        store.touch_last_used(used_id, 50).unwrap();
+
+        let del = store.delete_unused_clips().unwrap();
+        assert_eq!(del.deleted_clips, 1);
+        let remaining: Vec<String> = store
+            .list_summaries(10)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.preview)
+            .collect();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&"pinned unused".to_string()));
+        assert!(remaining.contains(&"used later".to_string()));
     }
 }
