@@ -26,6 +26,10 @@ pub const STORAGE_FILTER_HEIGHT: f32 = 44.0;
 pub const STORAGE_FOOTER_HEIGHT: f32 = 54.0;
 pub const STORAGE_ROW_HEIGHT: f32 = 58.0;
 pub const STORAGE_EXPANDED_EXTRA: f32 = 44.0;
+pub const PROPERTIES_WIDTH: f32 = 480.0;
+pub const PROPERTIES_HEIGHT: f32 = 430.0;
+pub const PROPERTIES_HEADER_HEIGHT: f32 = 48.0;
+pub const PROPERTIES_FOOTER_HEIGHT: f32 = 48.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RectF {
@@ -755,9 +759,80 @@ pub struct StorageRow {
     pub pinned: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StorageSortChoice {
+    #[default]
+    SizeDesc,
+    LastUsedDesc,
+    CreatedDesc,
+}
+
+impl StorageSortChoice {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::SizeDesc => Self::LastUsedDesc,
+            Self::LastUsedDesc => Self::CreatedDesc,
+            Self::CreatedDesc => Self::SizeDesc,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SizeDesc => "Sort: Largest",
+            Self::LastUsedDesc => "Sort: Recent",
+            Self::CreatedDesc => "Sort: Newest",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StorageAgeFilter {
+    #[default]
+    Any,
+    Older7d,
+    Older30d,
+}
+
+impl StorageAgeFilter {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Any => Self::Older7d,
+            Self::Older7d => Self::Older30d,
+            Self::Older30d => Self::Any,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any age",
+            Self::Older7d => "> 7 days",
+            Self::Older30d => "> 30 days",
+        }
+    }
+
+    #[must_use]
+    pub const fn older_than_ms(self) -> Option<i64> {
+        match self {
+            Self::Any => None,
+            Self::Older7d => Some(7 * 86_400_000),
+            Self::Older30d => Some(30 * 86_400_000),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageHit {
     FilterChip(StorageChip),
+    SearchBox,
+    SearchClear,
+    CycleAge,
+    CycleSort,
+    ScrollbarTrack,
+    ScrollbarThumb,
     Checkbox(ClipId),
     InspectFormats(ClipId),
     SelectVisible,
@@ -768,6 +843,11 @@ pub enum StorageHit {
 #[derive(Debug, Default)]
 pub struct StorageState {
     pub chip: StorageChip,
+    pub sort: StorageSortChoice,
+    pub age_filter: StorageAgeFilter,
+    pub query: String,
+    pub search_focused: bool,
+    pub caret_visible: bool,
     pub rows: Vec<StorageRow>,
     pub selected: HashSet<ClipId>,
     pub expanded: Option<ClipId>,
@@ -776,6 +856,8 @@ pub struct StorageState {
     pub external_blob_bytes: u64,
     pub total_clips: usize,
     pub scroll_px: f32,
+    pub scrollbar_dragging: bool,
+    pub scrollbar_drag_offset_y: f32,
     pub undo_count: usize,
     pub undo_bytes: u64,
     pub busy: bool,
@@ -854,11 +936,71 @@ impl StorageState {
     }
 
     #[must_use]
+    pub fn content_height(&self) -> f32 {
+        self.rows
+            .iter()
+            .map(|r| {
+                STORAGE_ROW_HEIGHT
+                    + if self.expanded == Some(r.id) {
+                        STORAGE_EXPANDED_EXTRA
+                    } else {
+                        0.0
+                    }
+            })
+            .sum()
+    }
+
+    #[must_use]
+    pub fn max_scroll_px(&self, height: f32) -> f32 {
+        let list_h = (height - STORAGE_SUMMARY_HEIGHT - STORAGE_FILTER_HEIGHT - STORAGE_FOOTER_HEIGHT).max(0.0);
+        (self.content_height() - list_h).max(0.0)
+    }
+
+    pub fn scroll_to_ratio(&mut self, ratio: f32, height: f32) -> bool {
+        let max_px = self.max_scroll_px(height);
+        let next = (ratio.clamp(0.0, 1.0) * max_px).round();
+        if (next - self.scroll_px).abs() > 0.5 {
+            self.scroll_px = next;
+            return true;
+        }
+        false
+    }
+
+    #[must_use]
+    pub fn scrollbar_metrics(&self, width: f32, height: f32) -> Option<(RectF, RectF)> {
+        let list_top = STORAGE_SUMMARY_HEIGHT + STORAGE_FILTER_HEIGHT;
+        let list_bottom = (height - STORAGE_FOOTER_HEIGHT).max(list_top);
+        let track_h = list_bottom - list_top;
+        let total_h = self.content_height();
+        let max_px = (total_h - track_h).max(0.0);
+        if max_px <= 1.0 || track_h <= 1.0 {
+            return None;
+        }
+        let track = RectF::new(width - POPUP_SCROLLBAR_WIDTH, list_top, width, list_bottom);
+        let thumb_h = ((track_h / total_h) * track_h).clamp(28.0, track_h);
+        let progress = (self.scroll_px / max_px).clamp(0.0, 1.0);
+        let thumb_top = list_top + (track_h - thumb_h) * progress;
+        Some((track, RectF::new(track.left, thumb_top, track.right, thumb_top + thumb_h)))
+    }
+
+    #[must_use]
     pub fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Option<StorageHit> {
         for (chip, rect) in storage_chip_rects() {
             if rect.contains(x, y) {
                 return Some(StorageHit::FilterChip(chip));
             }
+        }
+        if !self.query.is_empty() && storage_search_clear_rect(width).contains(x, y) {
+            return Some(StorageHit::SearchClear);
+        }
+        if storage_search_rect(width).contains(x, y) {
+            return Some(StorageHit::SearchBox);
+        }
+        if storage_age_rect(width).contains(x, y) {
+            return Some(StorageHit::CycleAge);
+        }
+        if storage_sort_rect(width).contains(x, y) {
+            return Some(StorageHit::CycleSort);
         }
         if storage_delete_button_rect(width, height).contains(x, y) && !self.selected.is_empty() {
             return Some(StorageHit::DeleteSelected);
@@ -868,6 +1010,19 @@ impl StorageState {
         }
         if self.undo_count > 0 && storage_undo_button_rect(width, height).contains(x, y) {
             return Some(StorageHit::Undo);
+        }
+        if let Some((track, thumb)) = self.scrollbar_metrics(width, height) {
+            if thumb.contains(x, y) {
+                return Some(StorageHit::ScrollbarThumb);
+            }
+            if track.contains(x, y) {
+                return Some(StorageHit::ScrollbarTrack);
+            }
+        }
+        let list_top = STORAGE_SUMMARY_HEIGHT + STORAGE_FILTER_HEIGHT;
+        let list_bottom = (height - STORAGE_FOOTER_HEIGHT).max(list_top);
+        if y < list_top || y > list_bottom {
+            return None;
         }
         for (idx, row_rect, check_rect, inspect_rect) in self.row_layout(width, height) {
             if !row_rect.contains(x, y) {
@@ -927,6 +1082,157 @@ pub fn storage_select_visible_rect(width: f32, height: f32) -> RectF {
         width - spacing::MD - 134.0 - spacing::SM,
         top + 32.0,
     )
+}
+
+#[must_use]
+pub fn storage_sort_rect(width: f32) -> RectF {
+    let top = STORAGE_SUMMARY_HEIGHT + 9.0;
+    let bottom = STORAGE_SUMMARY_HEIGHT + 35.0;
+    RectF::new(width - spacing::MD - 102.0, top, width - spacing::MD, bottom)
+}
+
+#[must_use]
+pub fn storage_age_rect(width: f32) -> RectF {
+    let sort = storage_sort_rect(width);
+    RectF::new(sort.left - 8.0 - 78.0, sort.top, sort.left - 8.0, sort.bottom)
+}
+
+#[must_use]
+pub fn storage_search_rect(width: f32) -> RectF {
+    let age = storage_age_rect(width);
+    let left = (age.left - 8.0 - 200.0).max(408.0);
+    RectF::new(left, age.top, (age.left - 8.0).max(left + 60.0), age.bottom)
+}
+
+#[must_use]
+pub fn storage_search_clear_rect(width: f32) -> RectF {
+    let sr = storage_search_rect(width);
+    RectF::new(sr.right - 22.0, sr.top + 2.0, sr.right - 2.0, sr.bottom - 2.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertiesHit {
+    TogglePin,
+    CycleGroup,
+    TextInput,
+    Cancel,
+    Save,
+    SaveAndPaste,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PropertiesState {
+    pub clip_id: Option<ClipId>,
+    pub kind_label: String,
+    pub source_app: String,
+    pub age_label: String,
+    pub stored_bytes: u64,
+    pub raw_bytes: u64,
+    pub formats_text: String,
+    pub pinned: bool,
+    pub group_id: Option<GroupId>,
+    pub groups: Vec<PopupGroup>,
+    pub editable_text: Option<String>,
+    pub editing_text: bool,
+    pub caret_visible: bool,
+    pub hovered: Option<PropertiesHit>,
+    pub status: Option<String>,
+}
+
+impl PropertiesState {
+    #[must_use]
+    pub fn group_label(&self) -> String {
+        match self.group_id {
+            Some(gid) => self
+                .groups
+                .iter()
+                .find(|g| g.id == gid)
+                .map_or_else(|| "Group: None".to_string(), |g| format!("Group: {}", g.name)),
+            None => "Group: None".to_string(),
+        }
+    }
+
+    pub fn cycle_group(&mut self) {
+        if self.groups.is_empty() {
+            self.group_id = None;
+            return;
+        }
+        self.group_id = match self.group_id {
+            None => Some(self.groups[0].id),
+            Some(cur) => {
+                let next = self
+                    .groups
+                    .iter()
+                    .position(|g| g.id == cur)
+                    .map(|i| i + 1);
+                match next {
+                    Some(i) if i < self.groups.len() => Some(self.groups[i].id),
+                    _ => None,
+                }
+            }
+        };
+    }
+
+    #[must_use]
+    pub fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Option<PropertiesHit> {
+        if properties_pin_rect().contains(x, y) {
+            return Some(PropertiesHit::TogglePin);
+        }
+        if properties_group_rect(width).contains(x, y) {
+            return Some(PropertiesHit::CycleGroup);
+        }
+        if self.editable_text.is_some() && properties_text_rect(width, height).contains(x, y) {
+            return Some(PropertiesHit::TextInput);
+        }
+        if properties_cancel_rect(width, height).contains(x, y) {
+            return Some(PropertiesHit::Cancel);
+        }
+        if properties_save_rect(width, height).contains(x, y) {
+            return Some(PropertiesHit::Save);
+        }
+        if properties_save_paste_rect(width, height).contains(x, y) {
+            return Some(PropertiesHit::SaveAndPaste);
+        }
+        None
+    }
+}
+
+#[must_use]
+pub fn properties_pin_rect() -> RectF {
+    RectF::new(spacing::LG, 108.0, 124.0, 134.0)
+}
+
+#[must_use]
+pub fn properties_group_rect(width: f32) -> RectF {
+    RectF::new(134.0, 108.0, (width - spacing::LG).max(240.0), 134.0)
+}
+
+#[must_use]
+pub fn properties_text_rect(width: f32, height: f32) -> RectF {
+    RectF::new(
+        spacing::LG,
+        204.0,
+        (width - spacing::LG).max(240.0),
+        (height - PROPERTIES_FOOTER_HEIGHT - 12.0).max(260.0),
+    )
+}
+
+#[must_use]
+pub fn properties_save_paste_rect(width: f32, height: f32) -> RectF {
+    let top = height - PROPERTIES_FOOTER_HEIGHT + 8.0;
+    RectF::new(width - spacing::LG - 114.0, top, width - spacing::LG, top + 32.0)
+}
+
+#[must_use]
+pub fn properties_save_rect(width: f32, height: f32) -> RectF {
+    let sp = properties_save_paste_rect(width, height);
+    RectF::new(sp.left - 8.0 - 72.0, sp.top, sp.left - 8.0, sp.bottom)
+}
+
+#[must_use]
+pub fn properties_cancel_rect(width: f32, height: f32) -> RectF {
+    let save = properties_save_rect(width, height);
+    RectF::new(save.left - 8.0 - 72.0, save.top, save.left - 8.0, save.bottom)
 }
 
 #[must_use]
