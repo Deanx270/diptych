@@ -214,6 +214,72 @@ pub fn generate_png_thumbnail(png: &[u8], max_edge: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Losslessly stitches two or more PNG images horizontally or vertically onto an RGBA canvas.
+#[must_use]
+pub fn stitch_pngs(pngs: &[Vec<u8>], horizontal: bool) -> Option<Vec<u8>> {
+    if pngs.len() < 2 {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(pngs.len());
+    for bytes in pngs {
+        decoded.push(decode_png(bytes)?);
+    }
+
+    let (canvas_w, canvas_h) = if horizontal {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        for img in &decoded {
+            w = w.checked_add(img.width)?;
+            h = h.max(img.height);
+        }
+        (w, h)
+    } else {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        for img in &decoded {
+            w = w.max(img.width);
+            h = h.checked_add(img.height)?;
+        }
+        (w, h)
+    };
+    let canvas_len = (canvas_w as usize)
+        .checked_mul(canvas_h as usize)?
+        .checked_mul(4)?;
+    if canvas_w == 0 || canvas_h == 0 || canvas_len > MAX_PIXEL_BYTES {
+        return None;
+    }
+
+    let mut canvas = vec![0u8; canvas_len];
+    let dst_stride = (canvas_w as usize) * 4;
+    let mut ox = 0usize;
+    let mut oy = 0usize;
+    for img in &decoded {
+        let src_stride = (img.width as usize) * 4;
+        for row in 0..img.height as usize {
+            let dst_start = (oy + row) * dst_stride + ox * 4;
+            let src_start = row * src_stride;
+            canvas[dst_start..dst_start + src_stride]
+                .copy_from_slice(&img.rgba[src_start..src_start + src_stride]);
+        }
+        if horizontal {
+            ox += img.width as usize;
+        } else {
+            oy += img.height as usize;
+        }
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = Encoder::new(&mut out, canvas_w, canvas_h);
+        encoder.set_color(ColorType::Rgba);
+        encoder.set_depth(BitDepth::Eight);
+        encoder.set_compression(Compression::Fast);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&canvas).ok()?;
+    }
+    Some(out)
+}
+
 fn decode_dib(dib: &[u8]) -> Option<DecodedDib> {
     if dib.len() < 40 {
         return None;
@@ -593,5 +659,21 @@ mod tests {
         let thumb = generate_png_thumbnail(&png, 16).expect("thumbnail");
         let decoded = decode_png(&thumb).unwrap();
         assert_eq!((decoded.width, decoded.height), (16, 8));
+    }
+
+    #[test]
+    fn stitches_pngs_horizontally_and_vertically() {
+        let red = encode_dib_to_png(&sample_dib_bgra(2, 2, &[[255, 0, 0, 255]; 4])).unwrap();
+        let blue = encode_dib_to_png(&sample_dib_bgra(3, 1, &[[0, 0, 255, 255]; 3])).unwrap();
+
+        let horiz = decode_png(&stitch_pngs(&[red.clone(), blue.clone()], true).unwrap()).unwrap();
+        assert_eq!((horiz.width, horiz.height), (5, 2));
+        assert_eq!(&horiz.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&horiz.rgba[2 * 4..3 * 4], &[0, 0, 255, 255]);
+
+        let vert = decode_png(&stitch_pngs(&[red, blue], false).unwrap()).unwrap();
+        assert_eq!((vert.width, vert.height), (3, 3));
+        assert_eq!(&vert.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&vert.rgba[2 * 3 * 4..2 * 3 * 4 + 4], &[0, 0, 255, 255]);
     }
 }
