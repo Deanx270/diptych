@@ -6,15 +6,18 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use diptych_core::{ClipId, ClipSummary, SearchIndex, SearchMode, UndoQueue, format_bytes};
 use diptych_platform_win32::{
-    HotkeySpec, PopupAnchorMode, RegisteredFormats, SingleInstanceGuard, TrayIcon, WindowHandle,
-    add_clipboard_listener, clamp_window_to_monitor, flush_ole_clipboard, format_hotkey,
-    format_modifier_prefix, is_system_dark_mode, parse_global_hotkey, parse_key_combo,
-    position_popup_with_previous, process_name_for_hwnd, read_clipboard_clip,
-    register_global_hotkey, remove_clipboard_listener, restore_foreground, send_ctrl_v,
-    send_key_combo, set_autostart, to_wide_null, unregister_global_hotkey, write_clipboard_formats,
+    HotkeySpec, OleGuard, PopupAnchorMode, RegisteredFormats, SingleInstanceGuard, TrayIcon,
+    WindowHandle, add_clipboard_listener, clamp_window_to_monitor, drag_threshold,
+    flush_ole_clipboard, format_hotkey, format_modifier_prefix, is_system_dark_mode,
+    parse_global_hotkey, parse_key_combo, position_popup_with_previous, process_name_for_hwnd,
+    read_clipboard_clip, register_global_hotkey, remove_clipboard_listener,
+    resolve_write_format_id, restore_foreground, send_ctrl_v, send_key_combo, set_autostart,
+    start_ole_drag, to_wide_null, unregister_global_hotkey, write_clipboard_formats,
 };
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
@@ -58,7 +61,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{AppConfig, format_excluded_apps, parse_excluded_apps};
-use crate::worker::{WM_APP_WORKER_DONE, WorkerEvent, WorkerHandle, WorkerJob, now_unix_ms};
+use crate::worker::{
+    WM_APP_WORKER_DONE, WorkerEvent, WorkerHandle, WorkerJob, cleanup_stale_drag_files,
+    now_unix_ms,
+};
 
 const HOTKEY_ID: i32 = 1;
 const TRAY_ID: u32 = 1;
@@ -66,8 +72,10 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 2;
 const WM_APP_SHOW_POPUP: u32 = WM_APP + 3;
 const TIMER_UNDO_FLUSH: usize = 1;
 const TIMER_CARET_BLINK: usize = 2;
+const TIMER_DRAG_HIDE: usize = 3;
 const UNDO_GRACE_MS: i64 = 5_000;
 const CARET_BLINK_MS: u32 = 530;
+const DRAG_HIDE_DELAY_MS: u32 = 450;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const MAX_CACHED_THUMBS: usize = 256;
 
@@ -86,6 +94,16 @@ const MENU_QUIT: usize = 1008;
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingRowDrag {
+    idx: usize,
+    start_x: f32,
+    start_y: f32,
+    ctrl: bool,
+    shift: bool,
+    started_on_selected: bool,
 }
 
 struct AppState {
@@ -121,6 +139,8 @@ struct AppState {
     settings: SettingsState,
     props: PropertiesState,
     compare: CompareState,
+    pending_row_drag: Option<PendingRowDrag>,
+    in_drag: bool,
     undo: UndoQueue,
     worker: WorkerHandle,
     tray: Option<TrayIcon>,
@@ -209,6 +229,9 @@ fn main() {
         }
         return;
     };
+
+    let _ole = OleGuard::init();
+    cleanup_stale_drag_files();
 
     if config.autostart
         && let Ok(exe) = std::env::current_exe()
@@ -381,6 +404,8 @@ fn main() {
             settings: SettingsState::default(),
             props: PropertiesState::default(),
             compare: CompareState::default(),
+            pending_row_drag: None,
+            in_drag: false,
             undo: UndoQueue::new(UNDO_GRACE_MS),
             worker,
             tray,
@@ -1768,6 +1793,16 @@ unsafe extern "system" fn msg_wnd_proc(
         WM_TIMER => {
             if wparam == TIMER_UNDO_FLUSH {
                 with_app(flush_expired_deletes);
+            } else if wparam == TIMER_DRAG_HIDE {
+                unsafe { KillTimer(hwnd, TIMER_DRAG_HIDE) };
+                with_app(|state| {
+                    if state.in_drag && !state.popup.always_on_top {
+                        unsafe {
+                            KillTimer(state.msg_hwnd.as_raw(), TIMER_CARET_BLINK);
+                            ShowWindow(state.popup_hwnd.as_raw(), SW_HIDE);
+                        }
+                    }
+                });
             } else if wparam == TIMER_CARET_BLINK {
                 with_app(|state| {
                     if state.popup.search_focused || state.popup.group_prompt.is_some() {
@@ -1892,7 +1927,7 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_ACTIVATE => {
             if (wparam & 0xffff) == WA_INACTIVE as usize {
                 with_app(|state| {
-                    if !state.popup.always_on_top {
+                    if !state.popup.always_on_top && !state.in_drag {
                         hide_popup(state);
                     }
                 });
@@ -2225,6 +2260,7 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_MOUSEMOVE => {
             track_mouse_leave(hwnd);
             let (x, y) = lparam_point(lparam);
+            let mut drag_req = None;
             with_app(|state| {
                 let (w, h) = client_size(state.popup_hwnd);
                 if state.popup.scrollbar_dragging {
@@ -2238,12 +2274,129 @@ unsafe extern "system" fn popup_wnd_proc(
                     }
                     return;
                 }
+                if let Some(pending) = state.pending_row_drag {
+                    let (dx, dy) = drag_threshold();
+                    if !pending.shift
+                        && ((x - pending.start_x).abs() >= dx || (y - pending.start_y).abs() >= dy)
+                    {
+                        state.pending_row_drag = None;
+                        if !pending.started_on_selected {
+                            state.popup.clear_multi_select();
+                            state.popup.selected = pending.idx;
+                            state.popup.selection_anchor = Some(pending.idx);
+                        }
+                        let ids = state.popup.selected_ids();
+                        let clips: Vec<(ClipId, String)> = ids
+                            .iter()
+                            .filter_map(|id| {
+                                state
+                                    .summaries
+                                    .get(id)
+                                    .map(|s| (*id, s.preview.clone()))
+                                    .or_else(|| Some((*id, String::new())))
+                            })
+                            .collect();
+                        if !clips.is_empty() {
+                            let files_only = pending.ctrl
+                                || unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
+                            let (tx, rx) = mpsc::sync_channel(1);
+                            state.worker.send(WorkerJob::PrepareDrag {
+                                clips,
+                                files_only,
+                                separator: state.config.resolved_multi_paste_separator(),
+                                reply: tx,
+                            });
+                            drag_req = Some((rx, ids));
+                        }
+                    }
+                    return;
+                }
                 let next = state.popup.hit_test(w, h, x, y);
                 if next != state.popup.hovered {
                     state.popup.hovered = next;
                     invalidate(state.popup_hwnd);
                 }
             });
+            if let Some((rx, ids)) = drag_req {
+                unsafe { ReleaseCapture() };
+                match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(Ok(payload)) => {
+                        let mut win32_formats: Vec<(u16, Vec<u8>)> = Vec::new();
+                        let mut msg_hwnd = WindowHandle::NULL;
+                        let mut hide_after = false;
+                        with_app(|state| {
+                            for (fmt, bytes) in payload.formats {
+                                if let Some(cf) = resolve_write_format_id(fmt.as_str(), state.registered)
+                                    && let Ok(cf16) = u16::try_from(cf)
+                                {
+                                    win32_formats.push((cf16, bytes));
+                                }
+                            }
+                            if !win32_formats.is_empty() {
+                                state.in_drag = true;
+                                msg_hwnd = state.msg_hwnd;
+                                hide_after = !state.popup.always_on_top;
+                                state.popup.status_hint = Some(if payload.file_count > 1 {
+                                    format!("Dragging {} files...", payload.file_count)
+                                } else {
+                                    "Dragging clip...".to_string()
+                                });
+                                invalidate(state.popup_hwnd);
+                            }
+                        });
+                        if !win32_formats.is_empty() {
+                            if hide_after {
+                                unsafe {
+                                    SetTimer(
+                                        msg_hwnd.as_raw(),
+                                        TIMER_DRAG_HIDE,
+                                        DRAG_HIDE_DELAY_MS,
+                                        None,
+                                    );
+                                }
+                            }
+                            // Run DoDragDrop outside `with_app` so nested OLE messages never re-borrow `APP`.
+                            let drag_res = start_ole_drag(win32_formats);
+                            unsafe { KillTimer(msg_hwnd.as_raw(), TIMER_DRAG_HIDE) };
+                            with_app(|state| {
+                                state.in_drag = false;
+                                match drag_res {
+                                    Ok(true) => {
+                                        if state.config.update_order_on_paste {
+                                            state.worker.send(WorkerJob::TouchClips(ids));
+                                        }
+                                        state.popup.status_hint = Some(if payload.clip_count > 1 {
+                                            format!("Dropped {} clips", payload.clip_count)
+                                        } else {
+                                            "Dropped clip".to_string()
+                                        });
+                                    }
+                                    Ok(false) => {
+                                        state.popup.status_hint = Some("Drag cancelled".to_string());
+                                    }
+                                    Err(err) => {
+                                        state.popup.status_hint = Some(err.to_string());
+                                    }
+                                }
+                                if state.popup.always_on_top {
+                                    unsafe {
+                                        ShowWindow(state.popup_hwnd.as_raw(), SW_SHOW);
+                                    }
+                                }
+                                invalidate(state.popup_hwnd);
+                            });
+                        }
+                    }
+                    Ok(Err(err)) => with_app(|state| {
+                        state.popup.status_hint = Some(err);
+                        invalidate(state.popup_hwnd);
+                    }),
+                    Err(_) => with_app(|state| {
+                        state.popup.status_hint = Some("Timed out preparing drag".to_string());
+                        invalidate(state.popup_hwnd);
+                    }),
+                }
+            }
             0
         }
         WM_LBUTTONUP => {
@@ -2252,6 +2405,20 @@ unsafe extern "system" fn popup_wnd_proc(
                 if state.popup.scrollbar_dragging {
                     state.popup.scrollbar_dragging = false;
                     release = true;
+                    invalidate(state.popup_hwnd);
+                } else if let Some(pending) = state.pending_row_drag.take() {
+                    release = true;
+                    state.popup.search_focused = true;
+                    if pending.shift {
+                        state.popup.select_range_to(pending.idx);
+                    } else if pending.ctrl {
+                        state.popup.toggle_multi_select(pending.idx);
+                    } else {
+                        state.popup.clear_multi_select();
+                        state.popup.selected = pending.idx;
+                        state.popup.selection_anchor = Some(pending.idx);
+                    }
+                    request_selected_preview(state);
                     invalidate(state.popup_hwnd);
                 }
             });
@@ -2262,6 +2429,7 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_CAPTURECHANGED => {
             with_app(|state| {
+                state.pending_row_drag = None;
                 if state.popup.scrollbar_dragging {
                     state.popup.scrollbar_dragging = false;
                     invalidate(state.popup_hwnd);
@@ -2403,18 +2571,21 @@ unsafe extern "system" fn popup_wnd_proc(
                         PopupHit::Row(idx) => {
                             let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
                             let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
-                            state.popup.search_focused = true;
-                            if shift {
-                                state.popup.select_range_to(idx);
-                            } else if ctrl {
-                                state.popup.toggle_multi_select(idx);
-                            } else {
-                                state.popup.clear_multi_select();
-                                state.popup.selected = idx;
-                                state.popup.selection_anchor = Some(idx);
-                            }
-                            request_selected_preview(state);
-                            invalidate(state.popup_hwnd);
+                            let selected_ids = state.popup.selected_ids();
+                            let started_on_selected = state
+                                .popup
+                                .rows
+                                .get(idx)
+                                .is_some_and(|r| selected_ids.contains(&r.id));
+                            state.pending_row_drag = Some(PendingRowDrag {
+                                idx,
+                                start_x: x,
+                                start_y: y,
+                                ctrl,
+                                shift,
+                                started_on_selected,
+                            });
+                            capture_scrollbar = true;
                         }
                         PopupHit::PasteButton => {
                             let ids = state.popup.selected_ids();

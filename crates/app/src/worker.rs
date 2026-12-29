@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,9 +9,11 @@ use diptych_capture::{
 };
 use diptych_core::{
     ClipId, ClipSummary, FormatId, FormatPolicy, GroupId, PrivacyFlags, RawClip, RetentionPolicy,
-    TextTransform, apply_text_transform,
+    TextTransform, apply_text_transform, hash_bytes,
 };
-use diptych_platform_win32::{WindowHandle, is_local_fixed_drive, shell_thumbnail_bgra};
+use diptych_platform_win32::{
+    WindowHandle, build_hdrop_bytes, is_local_fixed_drive, shell_thumbnail_bgra,
+};
 use diptych_store::{
     ClipStore, DeleteReport, GroupRecord, InsertOutcome, StorageQuery, StorageSummary,
     StoreOptions, StoredFormatMeta,
@@ -20,6 +22,13 @@ use regex::RegexBuilder;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_APP_WORKER_DONE: u32 = WM_APP + 1;
+
+#[derive(Debug)]
+pub struct DragPayload {
+    pub formats: Vec<(FormatId, Vec<u8>)>,
+    pub file_count: usize,
+    pub clip_count: usize,
+}
 
 #[derive(Debug)]
 pub enum WorkerJob {
@@ -88,6 +97,13 @@ pub enum WorkerJob {
         target_hwnd: WindowHandle,
         update_order: bool,
     },
+    PrepareDrag {
+        clips: Vec<(ClipId, String)>,
+        files_only: bool,
+        separator: String,
+        reply: SyncSender<Result<DragPayload, String>>,
+    },
+    TouchClips(Vec<ClipId>),
     UpdatePolicies {
         format_policy: FormatPolicy,
         retention_policy: RetentionPolicy,
@@ -599,6 +615,27 @@ impl WorkerHandle {
                             );
                         }
                     }
+                    WorkerJob::PrepareDrag {
+                        clips,
+                        files_only,
+                        separator,
+                        reply,
+                    } => {
+                        let res = build_drag_payload(
+                            &store,
+                            &clips,
+                            files_only,
+                            &separator,
+                            &drag_temp_dir(),
+                        );
+                        let _ = reply.send(res);
+                    }
+                    WorkerJob::TouchClips(ids) => {
+                        let now = now_unix_ms();
+                        for id in ids {
+                            let _ = store.touch_last_used(id, now);
+                        }
+                    }
                     WorkerJob::BackupDatabase => {
                         let backup_dir = store
                             .db_path()
@@ -793,6 +830,186 @@ fn load_paste_payload(
     Ok(out)
 }
 
+fn drag_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("DiptychDrag")
+}
+
+/// Removes temporary materialized drag files older than 24 hours without touching active uploads.
+pub fn cleanup_stale_drag_files() {
+    let dir = drag_temp_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let cutoff = Duration::from_secs(24 * 60 * 60);
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && now.duration_since(modified).is_ok_and(|age| age > cutoff)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn sanitize_drag_stem(preview: &str) -> String {
+    let trimmed = preview.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("CF_DIB")
+        || trimmed.eq_ignore_ascii_case("CF_DIBV5")
+        || trimmed.eq_ignore_ascii_case("PNG")
+        || trimmed.eq_ignore_ascii_case("DIB")
+        || trimmed.ends_with(" PNG")
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '×' | 'x' | 'X' | 'P' | 'N' | 'G'))
+    {
+        return "clip".to_string();
+    }
+
+    let mut stem = String::with_capacity(trimmed.len().min(40));
+    let mut prev_dash = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            stem.push(ch);
+            prev_dash = false;
+        } else if (ch == '-' || ch.is_whitespace() || ch == '.') && !prev_dash && !stem.is_empty() {
+            stem.push('-');
+            prev_dash = true;
+        }
+        if stem.len() >= 40 {
+            break;
+        }
+    }
+    let clean = stem.trim_matches('-');
+    if clean.is_empty() {
+        "clip".to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+fn write_drag_file(
+    dir: &Path,
+    stem: &str,
+    id: ClipId,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let digest = hash_bytes(bytes);
+    let b = digest.as_bytes();
+    let name = format!(
+        "{stem}-{}-{:02x}{:02x}{:02x}{:02x}.{ext}",
+        id.0, b[0], b[1], b[2], b[3]
+    );
+    let path = dir.join(&name);
+    if !path.exists() {
+        let tmp = dir.join(format!("{name}.tmp"));
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            if !path.exists() {
+                return Err(err.to_string());
+            }
+        }
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn build_drag_payload(
+    store: &ClipStore,
+    clips: &[(ClipId, String)],
+    files_only: bool,
+    separator: &str,
+    drag_dir: &Path,
+) -> Result<DragPayload, String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut text_parts: Vec<String> = Vec::new();
+
+    for (id, preview) in clips {
+        let stem = sanitize_drag_stem(preview);
+        if let Ok(hdrop) = store.read_format_bytes(*id, &FormatId::new(FormatId::HDROP)) {
+            for p in parse_hdrop_paths(&hdrop) {
+                if Path::new(&p).exists() {
+                    paths.push(p);
+                }
+            }
+            continue;
+        }
+        let png_opt = store
+            .read_format_bytes(*id, &FormatId::new(FormatId::PNG))
+            .ok()
+            .or_else(|| {
+                store
+                    .read_format_bytes(*id, &FormatId::new(FormatId::DIB))
+                    .ok()
+                    .and_then(|d| encode_dib_to_png(&d))
+            });
+        if let Some(png) = png_opt {
+            paths.push(write_drag_file(drag_dir, &stem, *id, "png", &png)?);
+            continue;
+        }
+        if let Ok(raw) = store.read_format_bytes(*id, &FormatId::new(FormatId::UNICODE_TEXT))
+            && let Some(text) = diptych_capture::decode_utf16_le_text(&raw)
+        {
+            paths.push(write_drag_file(
+                drag_dir,
+                &stem,
+                *id,
+                "txt",
+                text.as_bytes(),
+            )?);
+            text_parts.push(text);
+            continue;
+        }
+        if let Ok(html) = store.read_format_bytes(*id, &FormatId::new(FormatId::HTML)) {
+            paths.push(write_drag_file(drag_dir, &stem, *id, "html", &html)?);
+            continue;
+        }
+        if let Ok(rtf) = store.read_format_bytes(*id, &FormatId::new(FormatId::RTF)) {
+            paths.push(write_drag_file(drag_dir, &stem, *id, "rtf", &rtf)?);
+        }
+    }
+
+    let file_count = paths.len();
+    let mut formats: Vec<(FormatId, Vec<u8>)> = Vec::new();
+    let hdrop_bytes = build_hdrop_bytes(&paths);
+    if !hdrop_bytes.is_empty() {
+        // Place CF_HDROP first so browsers and upload drop targets pick files over raw text.
+        formats.push((FormatId::new(FormatId::HDROP), hdrop_bytes));
+    }
+
+    if !files_only {
+        if clips.len() == 1 {
+            if let Ok(native) = load_paste_payload(store, clips[0].0, false, None) {
+                for (fmt, bytes) in native {
+                    if fmt.as_str() != FormatId::HDROP {
+                        formats.push((fmt, bytes));
+                    }
+                }
+            }
+        } else if !text_parts.is_empty() {
+            let joined = text_parts.join(separator);
+            let mut wide: Vec<u8> = joined.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            wide.extend_from_slice(&[0, 0]);
+            formats.push((FormatId::new(FormatId::UNICODE_TEXT), wide));
+        }
+    }
+
+    if formats.is_empty() {
+        return Err("Dragged file(s) no longer exist on disk.".to_string());
+    }
+
+    Ok(DragPayload {
+        formats,
+        file_count,
+        clip_count: clips.len(),
+    })
+}
+
 fn export_clip_to_downloads(store: &ClipStore, id: ClipId) -> Result<String, String> {
     let dir = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -831,4 +1048,32 @@ pub fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_drag_file_stems() {
+        assert_eq!(sanitize_drag_stem("hello world.txt"), "hello-world-txt");
+        assert_eq!(sanitize_drag_stem("1920 × 1080 PNG"), "clip");
+        assert_eq!(sanitize_drag_stem("CF_DIB"), "clip");
+        assert_eq!(sanitize_drag_stem("   /\\:*?\"<>|   "), "clip");
+        let long = "a".repeat(80);
+        assert_eq!(sanitize_drag_stem(&long).len(), 40);
+    }
+
+    #[test]
+    fn writes_immutable_content_addressed_drag_file() {
+        let dir = std::env::temp_dir().join(format!("diptych-drag-test-{}", now_unix_ms()));
+        let first = write_drag_file(&dir, "note", ClipId(7), "txt", b"hello").unwrap();
+        let second = write_drag_file(&dir, "note", ClipId(7), "txt", b"hello").unwrap();
+        let edited = write_drag_file(&dir, "note", ClipId(7), "txt", b"hello v2").unwrap();
+        assert_eq!(first, second);
+        assert_ne!(first, edited);
+        assert_eq!(std::fs::read(&first).unwrap(), b"hello");
+        assert_eq!(std::fs::read(&edited).unwrap(), b"hello v2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
