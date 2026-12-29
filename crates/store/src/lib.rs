@@ -14,6 +14,7 @@ pub use db::{
     StorageSummary, StoreOptions, StoredFormatMeta,
 };
 pub use ditto_import::{
-    DittoImportReport, DittoScanReport, ImportCallbacks, import_ditto_db, scan_ditto_db,
+    DibEquivFn, DibToPngFn, DittoImportReport, DittoProgress, DittoScanReport, ImportCallbacks,
+    ProgressFn, import_ditto_db, scan_ditto_db,
 };
 pub use error::StoreError;

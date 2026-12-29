@@ -1,11 +1,12 @@
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use diptych_capture::{dib_equivalent_to_png, encode_dib_to_png};
 use diptych_core::{ClipKind, FormatId, FormatPolicy, SearchIndex, format_bytes};
 use diptych_store::{
-    ClipStore, ImportCallbacks, InsertOutcome, NewClip, NewFormat, StorageQuery, StorageSort,
-    StoreOptions, import_ditto_db, scan_ditto_db,
+    ClipStore, DittoProgress, ImportCallbacks, InsertOutcome, NewClip, NewFormat, StorageQuery,
+    StorageSort, StoreOptions, import_ditto_db, scan_ditto_db,
 };
 
 pub fn run_scan_ditto(path: &Path, policy: &FormatPolicy) -> Result<(), String> {
@@ -51,6 +52,13 @@ pub fn run_import_ditto(source: &Path, dest_db: &Path, policy: &FormatPolicy) ->
 
     let verify = dib_equivalent_to_png;
     let convert = encode_dib_to_png;
+    let on_progress = |p: &DittoProgress| {
+        print!(
+            "\r  [{}/{}] imported={} dedup={} dib_dropped={} dib->png={}   ",
+            p.processed, p.total, p.imported, p.deduplicated, p.dropped_dib, p.converted_dib
+        );
+        let _ = std::io::stdout().flush();
+    };
     let report = import_ditto_db(
         source,
         &mut store,
@@ -58,9 +66,18 @@ pub fn run_import_ditto(source: &Path, dest_db: &Path, policy: &FormatPolicy) ->
         &ImportCallbacks {
             verify_dib_equiv: Some(&verify),
             convert_dib_to_png: Some(&convert),
+            on_progress: Some(&on_progress),
         },
     )
     .map_err(|e| e.to_string())?;
+    println!();
+
+    let total_stored = report.sqlite_bytes.saturating_add(report.external_bytes);
+    let saved_pct = if report.source_bytes > 0 {
+        (1.0 - (total_stored as f64 / report.source_bytes as f64)) * 100.0
+    } else {
+        0.0
+    };
 
     println!("Import finished in {:.2}s", started.elapsed().as_secs_f64());
     println!("  Imported clips:          {}", report.imported);
@@ -72,6 +89,7 @@ pub fn run_import_ditto(source: &Path, dest_db: &Path, policy: &FormatPolicy) ->
     println!("  Source payload bytes:    {}", format_bytes(report.source_bytes));
     println!("  Diptych SQLite size:     {}", format_bytes(report.sqlite_bytes));
     println!("  Diptych external blobs:  {}", format_bytes(report.external_bytes));
+    println!("  Total stored (savings):  {} ({saved_pct:.1}%)", format_bytes(total_stored));
     if !report.warnings.is_empty() {
         println!("  Warnings:                {}", report.warnings.len());
     }

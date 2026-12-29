@@ -37,11 +37,23 @@ pub struct DittoImportReport {
 
 pub type DibEquivFn<'a> = dyn Fn(&[u8], &[u8]) -> bool + 'a;
 pub type DibToPngFn<'a> = dyn Fn(&[u8]) -> Option<Vec<u8>> + 'a;
+pub type ProgressFn<'a> = dyn Fn(&DittoProgress) + 'a;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DittoProgress {
+    pub processed: usize,
+    pub total: usize,
+    pub imported: usize,
+    pub deduplicated: usize,
+    pub dropped_dib: usize,
+    pub converted_dib: usize,
+}
 
 #[derive(Default)]
 pub struct ImportCallbacks<'a> {
     pub verify_dib_equiv: Option<&'a DibEquivFn<'a>>,
     pub convert_dib_to_png: Option<&'a DibToPngFn<'a>>,
+    pub on_progress: Option<&'a ProgressFn<'a>>,
 }
 
 impl std::fmt::Debug for ImportCallbacks<'_> {
@@ -49,6 +61,7 @@ impl std::fmt::Debug for ImportCallbacks<'_> {
         f.debug_struct("ImportCallbacks")
             .field("has_verify_dib_equiv", &self.verify_dib_equiv.is_some())
             .field("has_convert_dib_to_png", &self.convert_dib_to_png.is_some())
+            .field("has_on_progress", &self.on_progress.is_some())
             .finish()
     }
 }
@@ -195,9 +208,12 @@ pub fn import_ditto_db(
          FROM Data
          WHERE lParentID = ?1",
     )?;
+    let total = main_rows.len();
     let mut report = DittoImportReport::default();
 
-    for (parent_id, raw_created, raw_last_used, fallback_text, pinned) in main_rows {
+    for (idx, (parent_id, raw_created, raw_last_used, fallback_text, pinned)) in
+        main_rows.into_iter().enumerate()
+    {
         let rows: Vec<(String, Vec<u8>)> = data_stmt
             .query_map([parent_id], |r| {
                 let fmt: String = r.get(0)?;
@@ -322,6 +338,20 @@ pub fn import_ditto_db(
                     .push(format!("clip {parent_id} skipped: {err}"));
             }
         }
+
+        let processed = idx + 1;
+        if let Some(cb) = callbacks.on_progress
+            && (processed.is_multiple_of(25) || processed == total)
+        {
+            cb(&DittoProgress {
+                processed,
+                total,
+                imported: report.imported,
+                deduplicated: report.deduplicated,
+                dropped_dib: report.dropped_redundant_dib,
+                converted_dib: report.converted_dib_to_png,
+            });
+        }
     }
 
     let summary = target.storage_summary()?;
@@ -335,7 +365,11 @@ fn open_read_only(source_path: &Path) -> Result<Connection, StoreError> {
         source_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.execute_batch("PRAGMA busy_timeout = 2000;")?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 2000;
+         PRAGMA cache_size = -64000;
+         PRAGMA temp_store = MEMORY;",
+    )?;
     Ok(conn)
 }
 
@@ -513,6 +547,7 @@ mod tests {
             &ImportCallbacks {
                 verify_dib_equiv: Some(&verify),
                 convert_dib_to_png: Some(&convert),
+                on_progress: None,
             },
         )
         .unwrap();
