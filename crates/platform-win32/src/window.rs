@@ -185,8 +185,20 @@ pub fn is_system_dark_mode() -> bool {
     data == 0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PopupAnchorMode {
+    #[default]
+    Caret,
+    Cursor,
+    Center,
+}
+
 #[must_use]
 pub fn caret_or_cursor_point() -> (i32, i32) {
+    caret_point().unwrap_or_else(cursor_point)
+}
+
+fn caret_point() -> Option<(i32, i32)> {
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -199,10 +211,13 @@ pub fn caret_or_cursor_point() -> (i32, i32) {
         };
         // SAFETY: `info.hwndCaret` is reported non-null by `GetGUIThreadInfo`.
         if unsafe { ClientToScreen(info.hwndCaret, &mut pt) } != 0 {
-            return (pt.x, pt.y);
+            return Some((pt.x, pt.y));
         }
     }
+    None
+}
 
+fn cursor_point() -> (i32, i32) {
     let mut cursor = POINT { x: 0, y: 0 };
     // SAFETY: Valid mutable `POINT`.
     unsafe {
@@ -212,7 +227,21 @@ pub fn caret_or_cursor_point() -> (i32, i32) {
 }
 
 #[must_use]
-pub fn clamp_window_to_monitor(x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
+pub fn position_popup_smart(width: i32, height: i32, mode: PopupAnchorMode) -> (i32, i32) {
+    let anchor = match mode {
+        PopupAnchorMode::Caret => caret_point().unwrap_or_else(cursor_point),
+        PopupAnchorMode::Cursor | PopupAnchorMode::Center => cursor_point(),
+    };
+    let work = monitor_work_area(anchor.0, anchor.1);
+    match mode {
+        PopupAnchorMode::Center => optical_center_in_work_area(width, height, work),
+        PopupAnchorMode::Caret | PopupAnchorMode::Cursor => {
+            position_popup_near_anchor(anchor.0, anchor.1, width, height, work)
+        }
+    }
+}
+
+fn monitor_work_area(x: i32, y: i32) -> RECT {
     let pt = POINT { x, y };
     // SAFETY: Pure query returning the nearest monitor handle.
     let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
@@ -222,9 +251,48 @@ pub fn clamp_window_to_monitor(x: i32, y: i32, width: i32, height: i32) -> (i32,
     };
     // SAFETY: `cbSize` matches `MONITORINFO` size.
     if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
-        return (x, y);
+        return RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
     }
-    clamp_against_work_area(x, y, width, height, info.rcWork)
+    info.rcWork
+}
+
+fn position_popup_near_anchor(
+    anchor_x: i32,
+    anchor_y: i32,
+    width: i32,
+    height: i32,
+    work: RECT,
+) -> (i32, i32) {
+    const GAP: i32 = 6;
+    let x = if anchor_x + GAP + width <= work.right {
+        anchor_x + GAP
+    } else {
+        anchor_x - width - GAP
+    };
+    let y = if anchor_y + GAP + height <= work.bottom {
+        anchor_y + GAP
+    } else {
+        anchor_y - height - GAP
+    };
+    clamp_against_work_area(x, y, width, height, work)
+}
+
+fn optical_center_in_work_area(width: i32, height: i32, work: RECT) -> (i32, i32) {
+    let work_w = (work.right - work.left).max(width);
+    let work_h = (work.bottom - work.top).max(height);
+    let x = work.left + (work_w - width) / 2;
+    let y = work.top + ((work_h - height) as f32 * 0.38).round() as i32;
+    clamp_against_work_area(x, y, width, height, work)
+}
+
+#[must_use]
+pub fn clamp_window_to_monitor(x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
+    clamp_against_work_area(x, y, width, height, monitor_work_area(x, y))
 }
 
 fn clamp_against_work_area(x: i32, y: i32, width: i32, height: i32, work: RECT) -> (i32, i32) {
@@ -466,6 +534,24 @@ mod tests {
         assert_eq!(clamp_against_work_area(1800, 900, 600, 400, work), (1320, 640));
         let (x, y) = clamp_window_to_monitor(99_999, 99_999, 400, 300);
         assert!(x < 99_999 && y < 99_999);
+    }
+
+    #[test]
+    fn flips_popup_away_from_edges_and_centers_optically() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(position_popup_near_anchor(100, 100, 376, 368, work), (106, 106));
+        assert_eq!(
+            position_popup_near_anchor(1850, 990, 376, 368, work),
+            (1468, 616)
+        );
+        let (cx, cy) = optical_center_in_work_area(376, 368, work);
+        assert_eq!(cx, (1920 - 376) / 2);
+        assert!(cy < (1040 - 368) / 2);
     }
 
     #[test]

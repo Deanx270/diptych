@@ -5,8 +5,28 @@ use diptych_core::format_policy::{
     DEFAULT_EXTERNAL_BLOB_THRESHOLD_BYTES, DEFAULT_ZSTD_THRESHOLD_BYTES,
 };
 use diptych_core::{FormatPolicy, RetentionPolicy};
+use diptych_platform_win32::PopupAnchorMode;
 use diptych_ui::ThemeMode;
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigPlacement {
+    #[default]
+    Caret,
+    Cursor,
+    Center,
+}
+
+impl From<ConfigPlacement> for PopupAnchorMode {
+    fn from(value: ConfigPlacement) -> Self {
+        match value {
+            ConfigPlacement::Caret => Self::Caret,
+            ConfigPlacement::Cursor => Self::Cursor,
+            ConfigPlacement::Center => Self::Center,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,6 +51,7 @@ impl From<ConfigTheme> for ThemeMode {
 #[serde(default)]
 pub struct AppConfig {
     pub theme: ConfigTheme,
+    pub placement: ConfigPlacement,
     pub data_dir: Option<PathBuf>,
     pub max_total_bytes: Option<u64>,
     pub max_clips: Option<usize>,
@@ -47,6 +68,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: ConfigTheme::System,
+            placement: ConfigPlacement::Caret,
             data_dir: None,
             max_total_bytes: Some(1024 * 1024 * 1024),
             max_clips: Some(25_000),

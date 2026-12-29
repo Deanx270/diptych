@@ -10,8 +10,9 @@ pub use clipboard::{
 };
 pub use error::Win32Error;
 pub use window::{
-    SingleInstanceGuard, TrayIcon, WindowHandle, add_clipboard_listener, caret_or_cursor_point,
-    clamp_window_to_monitor, from_wide_null, is_local_fixed_drive, is_system_dark_mode,
-    process_name_for_hwnd, register_global_hotkey, remove_clipboard_listener, restore_foreground,
-    send_ctrl_v, set_autostart, to_wide_null, unregister_global_hotkey,
+    PopupAnchorMode, SingleInstanceGuard, TrayIcon, WindowHandle, add_clipboard_listener,
+    caret_or_cursor_point, clamp_window_to_monitor, from_wide_null, is_local_fixed_drive,
+    is_system_dark_mode, position_popup_smart, process_name_for_hwnd, register_global_hotkey,
+    remove_clipboard_listener, restore_foreground, send_ctrl_v, set_autostart, to_wide_null,
+    unregister_global_hotkey,
 };

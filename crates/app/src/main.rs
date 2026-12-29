@@ -9,10 +9,11 @@ use std::ptr;
 
 use diptych_core::{ClipId, ClipSummary, SearchIndex, SearchMode, UndoQueue, format_bytes};
 use diptych_platform_win32::{
-    RegisteredFormats, SingleInstanceGuard, TrayIcon, WindowHandle, add_clipboard_listener,
-    caret_or_cursor_point, clamp_window_to_monitor, flush_ole_clipboard, is_system_dark_mode,
-    read_clipboard_clip, register_global_hotkey, remove_clipboard_listener, restore_foreground,
-    send_ctrl_v, set_autostart, to_wide_null, unregister_global_hotkey, write_clipboard_formats,
+    PopupAnchorMode, RegisteredFormats, SingleInstanceGuard, TrayIcon, WindowHandle,
+    add_clipboard_listener, clamp_window_to_monitor, flush_ole_clipboard, is_system_dark_mode,
+    position_popup_smart, read_clipboard_clip, register_global_hotkey, remove_clipboard_listener,
+    restore_foreground, send_ctrl_v, set_autostart, to_wide_null, unregister_global_hotkey,
+    write_clipboard_formats,
 };
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
@@ -295,7 +296,7 @@ fn main() {
     });
 
     if open_on_start {
-        with_app(show_popup);
+        with_app(|state| show_popup(state, state.config.placement.into()));
     }
 
     let mut msg = MSG::default();
@@ -546,7 +547,7 @@ fn request_selected_preview(state: &mut AppState) {
     }
 }
 
-fn show_popup(state: &mut AppState) {
+fn show_popup(state: &mut AppState, mode: PopupAnchorMode) {
     // SAFETY: Queries current foreground window before activating Diptych popup.
     let fg = WindowHandle::from_raw(unsafe { GetForegroundWindow() });
     if fg != state.popup_hwnd && fg != state.storage_hwnd {
@@ -555,8 +556,7 @@ fn show_popup(state: &mut AppState) {
 
     let desired_w = state.popup.desired_width() as i32;
     let desired_h = POPUP_HEIGHT as i32;
-    let (px, py) = caret_or_cursor_point();
-    let (x, y) = clamp_window_to_monitor(px + 8, py + 8, desired_w, desired_h);
+    let (x, y) = position_popup_smart(desired_w, desired_h, mode);
     state.popup.chip = FilterChip::All;
     state.popup.query.clear();
     state.popup.selected = 0;
@@ -994,7 +994,7 @@ unsafe extern "system" fn msg_wnd_proc(
         }
         WM_HOTKEY => {
             if wparam as i32 == HOTKEY_ID {
-                with_app(show_popup);
+                with_app(|state| show_popup(state, state.config.placement.into()));
             }
             0
         }
@@ -1003,7 +1003,7 @@ unsafe extern "system" fn msg_wnd_proc(
             0
         }
         WM_APP_SHOW_POPUP => {
-            with_app(show_popup);
+            with_app(|state| show_popup(state, state.config.placement.into()));
             0
         }
         WM_SETTINGCHANGE => {
@@ -1021,14 +1021,14 @@ unsafe extern "system" fn msg_wnd_proc(
             if ev == WM_RBUTTONUP {
                 with_app(show_tray_menu);
             } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                with_app(show_popup);
+                with_app(|state| show_popup(state, PopupAnchorMode::Cursor));
             }
             0
         }
         WM_COMMAND => {
             let cmd = wparam & 0xffff;
             with_app(|state| match cmd {
-                MENU_OPEN => show_popup(state),
+                MENU_OPEN => show_popup(state, PopupAnchorMode::Cursor),
                 MENU_STORAGE => show_storage(state),
                 MENU_PAUSE => state.paused = !state.paused,
                 MENU_THEME_SYSTEM => {
