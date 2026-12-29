@@ -4,6 +4,7 @@
 
 pub mod blob_store;
 pub mod db;
+pub mod ditto_import;
 pub mod error;
 pub mod schema;
 
@@ -11,5 +12,8 @@ pub use blob_store::{BlobStore, StoredExternalBlob, SweepReport, decode_payload,
 pub use db::{
     ClipStore, DeleteReport, InsertOutcome, NewClip, NewFormat, StorageQuery, StorageSort,
     StorageSummary, StoreOptions, StoredFormatMeta,
+};
+pub use ditto_import::{
+    DittoImportReport, DittoScanReport, ImportCallbacks, import_ditto_db, scan_ditto_db,
 };
 pub use error::StoreError;
