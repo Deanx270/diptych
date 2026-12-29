@@ -9,6 +9,33 @@ use diptych_store::{
     StorageSort, StoreOptions, import_ditto_db, scan_ditto_db,
 };
 
+pub fn run_stats(db_path: &Path, policy: &FormatPolicy) -> Result<(), String> {
+    let store = ClipStore::open(
+        db_path,
+        StoreOptions {
+            external_blob_threshold_bytes: policy.external_blob_threshold_bytes,
+            zstd_threshold_bytes: policy.zstd_threshold_bytes,
+            enable_mmap: false,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let summary = store.storage_summary().map_err(|e| e.to_string())?;
+    let groups = store.list_groups().map_err(|e| e.to_string())?;
+    let total = summary.sqlite_bytes.saturating_add(summary.external_blob_bytes);
+    println!("Diptych database stats: {}", db_path.display());
+    println!("  Clips:           {}", summary.clip_count);
+    println!("  Pinned clips:    {}", summary.pinned_count);
+    println!("  Groups:          {}", groups.len());
+    println!("  SQLite size:     {}", format_bytes(summary.sqlite_bytes));
+    println!(
+        "  External blobs:  {} ({} files)",
+        format_bytes(summary.external_blob_bytes),
+        summary.external_blob_count
+    );
+    println!("  Total stored:    {}", format_bytes(total));
+    Ok(())
+}
+
 pub fn run_scan_ditto(path: &Path, policy: &FormatPolicy) -> Result<(), String> {
     let report = scan_ditto_db(path, policy).map_err(|e| e.to_string())?;
     println!("Ditto dry-run scan (read-only): {}", path.display());

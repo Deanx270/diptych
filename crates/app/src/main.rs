@@ -77,6 +77,7 @@ const MENU_THEME_SYSTEM: usize = 1004;
 const MENU_THEME_DARK: usize = 1005;
 const MENU_THEME_LIGHT: usize = 1006;
 const MENU_RETENTION: usize = 1007;
+const MENU_DELETE_UNUSED: usize = 1010;
 const MENU_SETTINGS: usize = 1009;
 const MENU_QUIT: usize = 1008;
 
@@ -135,6 +136,13 @@ fn main() {
             }
             "--open" => {
                 open_on_start = true;
+            }
+            "--stats" => {
+                if let Err(err) = cli::run_stats(&db_path, &policy) {
+                    eprintln!("stats failed: {err}");
+                    std::process::exit(1);
+                }
+                return;
             }
             "--scan-ditto" => {
                 let Some(path) = args.get(i + 1) else {
@@ -381,6 +389,7 @@ fn print_usage() {
     println!("Diptych {} — MIT Windows Clipboard Manager", env!("CARGO_PKG_VERSION"));
     println!("  diptych                        Start resident tray app (Ctrl+` to open)");
     println!("  diptych --open                 Start and immediately open popup");
+    println!("  diptych --stats                Show database clip, group, and size totals");
     println!("  diptych --scan-ditto <path>    Dry-run scan a Ditto.db (read-only)");
     println!("  diptych --import-ditto <path>  Import a Ditto.db losslessly (read-only source)");
     println!("  diptych --bench-synthetic [N]  Run synthetic storage/search/delete benchmark");
@@ -1489,7 +1498,9 @@ fn handle_worker_events(state: &mut AppState) {
                 invalidate(state.storage_hwnd);
             }
             WorkerEvent::Status(msg) => {
+                state.popup.status_hint = Some(msg.clone());
                 state.storage.status_message = Some(msg);
+                invalidate(state.popup_hwnd);
                 invalidate(state.storage_hwnd);
             }
             WorkerEvent::Error(err) => {
@@ -1556,6 +1567,7 @@ fn show_tray_menu(state: &mut AppState) {
                 },
         );
         add(MENU_RETENTION, "Run Retention Now", MF_STRING);
+        add(MENU_DELETE_UNUSED, "Delete Unused Clips", MF_STRING);
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         add(MENU_QUIT, "Quit", MF_STRING);
 
@@ -1733,6 +1745,7 @@ unsafe extern "system" fn msg_wnd_proc(
                     apply_theme_change(state);
                 }
                 MENU_RETENTION => state.worker.send(WorkerJob::RunRetention),
+                MENU_DELETE_UNUSED => state.worker.send(WorkerJob::DeleteUnusedClips),
                 MENU_QUIT => unsafe { PostQuitMessage(0) },
                 _ => {}
             });
@@ -1899,6 +1912,11 @@ unsafe extern "system" fn popup_wnd_proc(
                     invalidate(state.popup_hwnd);
                 }
                 key if ctrl && key == u16::from(b'P') => toggle_selected_pin(state),
+                key if ctrl && key == u16::from(b'S') => {
+                    if let Some(id) = state.popup.selected_row().map(|r| r.id) {
+                        state.worker.send(WorkerJob::ExportClip(id));
+                    }
+                }
                 key if ctrl && key == u16::from(b'M') => {
                     if state.popup.selected_row().is_some() {
                         state.popup.move_picker_open = !state.popup.move_picker_open;

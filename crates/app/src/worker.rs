@@ -80,6 +80,8 @@ pub enum WorkerJob {
         retention_policy: RetentionPolicy,
     },
     DeleteClips(Vec<ClipId>),
+    DeleteUnusedClips,
+    ExportClip(ClipId),
     RunRetention,
     Shutdown,
 }
@@ -519,6 +521,26 @@ impl WorkerHandle {
                         }
                         Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
                     },
+                    WorkerJob::DeleteUnusedClips => match store.delete_unused_clips() {
+                        Ok(report) => {
+                            let _ = store.sweep_orphans(Duration::from_secs(60));
+                            if let Ok(summary) = store.storage_summary() {
+                                emit(
+                                    &evt_tx,
+                                    notify_hwnd,
+                                    WorkerEvent::DeleteComplete { report, summary },
+                                );
+                            }
+                            if let Ok(list) = store.list_summaries(25_000) {
+                                emit(&evt_tx, notify_hwnd, WorkerEvent::InitialSummaries(list));
+                            }
+                        }
+                        Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                    },
+                    WorkerJob::ExportClip(id) => match export_clip_to_downloads(&store, id) {
+                        Ok(msg) => emit(&evt_tx, notify_hwnd, WorkerEvent::Status(msg)),
+                        Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err)),
+                    },
                     WorkerJob::RunRetention => {
                         if let Ok((_plan, report)) = store.run_retention(&retention_policy, now_unix_ms()) {
                             let _ = store.sweep_orphans(Duration::from_secs(60));
@@ -634,6 +656,28 @@ fn load_paste_payload(
     }
 
     Ok(out)
+}
+
+fn export_clip_to_downloads(store: &ClipStore, id: ClipId) -> Result<String, String> {
+    let dir = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Downloads");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    if let Ok(png) = store.read_format_bytes(id, &FormatId::new(FormatId::PNG)) {
+        let name = format!("diptych-clip-{}.png", id.0);
+        std::fs::write(dir.join(&name), png).map_err(|e| e.to_string())?;
+        return Ok(format!("Saved {name} to Downloads"));
+    }
+    if let Ok(raw) = store.read_format_bytes(id, &FormatId::new(FormatId::UNICODE_TEXT))
+        && let Some(text) = diptych_capture::decode_utf16_le_text(&raw)
+    {
+        let name = format!("diptych-clip-{}.txt", id.0);
+        std::fs::write(dir.join(&name), text).map_err(|e| e.to_string())?;
+        return Ok(format!("Saved {name} to Downloads"));
+    }
+    Err("Only PNG image and text clips can be exported.".to_string())
 }
 
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
