@@ -797,6 +797,18 @@ impl ClipStore {
         )?;
         Ok(())
     }
+
+    /// Creates a live, WAL-safe snapshot of the SQLite database using `VACUUM INTO`.
+    pub fn backup_database(&self, backup_dir: &Path, unix_secs: i64) -> Result<PathBuf, StoreError> {
+        fs::create_dir_all(backup_dir)?;
+        let dest = backup_dir.join(format!("diptych-backup-{unix_secs}.db"));
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        let escaped = dest.to_string_lossy().replace('\'', "''");
+        self.conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+        Ok(dest)
+    }
 }
 
 fn upsert_blob(
@@ -1338,5 +1350,17 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert!(remaining.contains(&"pinned unused".to_string()));
         assert!(remaining.contains(&"used later".to_string()));
+    }
+
+    #[test]
+    fn backup_database_creates_readable_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ClipStore::open(dir.path().join("diptych.db"), StoreOptions::default()).unwrap();
+        store.insert_clip(text_clip("backup me", 10, false)).unwrap();
+
+        let backup = store.backup_database(&dir.path().join("backups"), 1_700_000_000).unwrap();
+        assert!(backup.exists());
+        let backup_store = ClipStore::open(&backup, StoreOptions::default()).unwrap();
+        assert_eq!(backup_store.storage_summary().unwrap().clip_count, 1);
     }
 }
