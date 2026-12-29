@@ -6,9 +6,11 @@ use crate::theme::spacing;
 
 pub const POPUP_COMPACT_WIDTH: f32 = 376.0;
 pub const POPUP_EXPANDED_WIDTH: f32 = 760.0;
-pub const POPUP_HEIGHT: f32 = 468.0;
-pub const POPUP_HEADER_HEIGHT: f32 = 78.0;
-pub const POPUP_FOOTER_HEIGHT: f32 = 30.0;
+pub const POPUP_CORE_HEIGHT: f32 = 340.0;
+pub const POPUP_CHIP_ROW_HEIGHT: f32 = 28.0;
+pub const POPUP_HEIGHT: f32 = POPUP_CORE_HEIGHT + POPUP_CHIP_ROW_HEIGHT;
+pub const POPUP_HEADER_HEIGHT: f32 = 44.0 + POPUP_CHIP_ROW_HEIGHT;
+pub const POPUP_FOOTER_HEIGHT: f32 = 28.0;
 pub const POPUP_TEXT_ROW_SINGLE: f32 = 34.0;
 pub const POPUP_TEXT_ROW_DOUBLE: f32 = 50.0;
 pub const POPUP_IMG_ROW_MIN: f32 = 36.0;
@@ -419,8 +421,8 @@ pub fn popup_preview_rect(width: f32, height: f32, preview_open: bool) -> RectF 
 #[must_use]
 pub fn popup_chip_rects() -> Vec<(FilterChip, RectF)> {
     let mut x = spacing::SM + 2.0;
-    let top = 47.0;
-    let bottom = 70.0;
+    let top = 45.0;
+    let bottom = 67.0;
     FilterChip::ALL
         .into_iter()
         .map(|chip| {

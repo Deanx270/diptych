@@ -11,10 +11,10 @@ pub use d2d::{
 };
 pub use render::{render_popup, render_storage};
 pub use state::{
-    FilterChip, POPUP_COMPACT_WIDTH, POPUP_EXPANDED_WIDTH, POPUP_FOOTER_HEIGHT,
-    POPUP_HEADER_HEIGHT, POPUP_HEIGHT, POPUP_IMG_ROW_MAX, POPUP_IMG_ROW_MIN, POPUP_SLOT_GUTTER,
-    POPUP_TEXT_ROW_DOUBLE, POPUP_TEXT_ROW_SINGLE, PopupHit, PopupRow, PopupState, PreviewContent,
-    RectF, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT, STORAGE_FOOTER_HEIGHT, STORAGE_HEIGHT,
+    FilterChip, POPUP_CHIP_ROW_HEIGHT, POPUP_COMPACT_WIDTH, POPUP_CORE_HEIGHT,
+    POPUP_EXPANDED_WIDTH, POPUP_FOOTER_HEIGHT, POPUP_HEADER_HEIGHT, POPUP_HEIGHT,
+    POPUP_IMG_ROW_MAX, POPUP_IMG_ROW_MIN, POPUP_SLOT_GUTTER, POPUP_TEXT_ROW_DOUBLE,
+    POPUP_TEXT_ROW_SINGLE, PopupHit, PopupRow, PopupState, PreviewContent, RectF, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT, STORAGE_FOOTER_HEIGHT, STORAGE_HEIGHT,
     STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, STORAGE_WIDTH, StorageChip, StorageHit, StorageRow,
     StorageState, popup_chip_rects, popup_list_rect, popup_paste_button_rect, popup_preview_rect,
     popup_preview_toggle_rect, popup_storage_link_rect, quick_slot_index_for_vk, quick_slot_label,

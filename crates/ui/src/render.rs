@@ -49,11 +49,11 @@ pub fn render_popup(
 
     draw_brand_mark(
         target,
-        RectF::new(spacing::SM + 2.0, 12.0, spacing::SM + 26.0, 36.0),
+        RectF::new(spacing::SM + 2.0, 11.0, spacing::SM + 24.0, 33.0),
         palette,
     );
 
-    let search_rect = RectF::new(spacing::SM + 34.0, 9.0, width - spacing::SM - 2.0, 39.0);
+    let search_rect = RectF::new(spacing::SM + 32.0, 7.0, width - spacing::SM - 2.0, 37.0);
     let search_fill = if palette.is_dark {
         palette.bg_sunken
     } else {
