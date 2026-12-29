@@ -553,6 +553,15 @@ pub fn render_popup(
                     );
                 }
             }
+            if state.show_pasted_indicator && row.was_pasted && !row.pinned {
+                let dot = RectF::new(
+                    row_rect.right - 9.0,
+                    row_rect.top + 5.0,
+                    row_rect.right - 5.0,
+                    row_rect.top + 9.0,
+                );
+                fill_round(target, dot, 2.0, palette.accent_ring.with_alpha(180));
+            }
         }
 
         if last_bottom < list_rect.bottom {
@@ -675,9 +684,49 @@ fn render_preview_pane(
     height: f32,
 ) {
     let pad = spacing::MD;
+    for (mode, label, pill) in PopupState::preview_mode_rects(width, height) {
+        let active = state.preview_mode == mode;
+        let hovered = state.hovered == Some(PopupHit::PreviewMode(mode));
+        fill_round(
+            target,
+            pill,
+            pill.height() * 0.5,
+            if active {
+                palette.accent_tint
+            } else if hovered {
+                palette.bg_elevated
+            } else {
+                palette.bg_surface
+            },
+        );
+        stroke_round(
+            target,
+            pill,
+            pill.height() * 0.5,
+            1.0,
+            if active {
+                palette.accent_ring
+            } else {
+                palette.border_subtle
+            },
+        );
+        draw_text(
+            target,
+            res,
+            label,
+            pill,
+            TextStyle::Meta,
+            TextAlign::Center,
+            if active {
+                palette.accent_tint_text
+            } else {
+                palette.text_secondary
+            },
+        );
+    }
     let content_rect = RectF::new(
         rect.left + pad,
-        rect.top + pad,
+        rect.top + 36.0,
         rect.right - pad,
         rect.bottom - pad - 42.0,
     );

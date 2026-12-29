@@ -213,7 +213,33 @@ pub struct PopupRow {
     pub raw_size_bytes: u64,
     pub age_label: String,
     pub pinned: bool,
+    pub was_pasted: bool,
     pub group_id: Option<GroupId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewMode {
+    #[default]
+    Auto,
+    Text,
+    Html,
+    Rtf,
+    Image,
+}
+
+impl PreviewMode {
+    pub const ALL: [Self; 5] = [Self::Auto, Self::Text, Self::Html, Self::Rtf, Self::Image];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Text => "Text",
+            Self::Html => "HTML",
+            Self::Rtf => "RTF",
+            Self::Image => "Img",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -260,6 +286,7 @@ pub enum PopupHit {
     Row(usize),
     PasteButton,
     PreviewToggle,
+    PreviewMode(PreviewMode),
     StorageLink,
 }
 
@@ -290,9 +317,15 @@ pub struct PopupState {
     pub special_paste_open: bool,
     pub always_on_top: bool,
     pub preview_open: bool,
+    pub preview_mode: PreviewMode,
     pub preview_clip_id: Option<ClipId>,
     pub preview: PreviewContent,
+    pub preview_text_raw: Option<String>,
+    pub preview_html: Option<String>,
+    pub preview_rtf: Option<String>,
+    pub preview_png: Option<(u32, u32, Vec<u8>)>,
     pub preview_formats: Vec<String>,
+    pub show_pasted_indicator: bool,
     pub status_hint: Option<String>,
 }
 
@@ -732,6 +765,71 @@ impl PopupState {
             .collect()
     }
 
+    pub fn apply_preview_mode(&mut self) {
+        self.preview = match self.preview_mode {
+            PreviewMode::Auto => {
+                if let Some((w, h, png)) = &self.preview_png {
+                    PreviewContent::ImageMeta {
+                        width: *w,
+                        height: *h,
+                        png_bytes: png.clone(),
+                    }
+                } else if let Some(txt) = &self.preview_text_raw {
+                    PreviewContent::Text(txt.clone())
+                } else if let Some(html) = &self.preview_html {
+                    PreviewContent::Text(html.clone())
+                } else if let Some(rtf) = &self.preview_rtf {
+                    PreviewContent::Text(rtf.clone())
+                } else {
+                    PreviewContent::Note("No previewable text or image format stored.".to_string())
+                }
+            }
+            PreviewMode::Text => {
+                if let Some(txt) = &self.preview_text_raw {
+                    PreviewContent::Text(txt.clone())
+                } else if let Some(html) = &self.preview_html {
+                    PreviewContent::Text(diptych_core::html_to_plain_text(html))
+                } else {
+                    PreviewContent::Note("No text format stored for this clip.".to_string())
+                }
+            }
+            PreviewMode::Html => match &self.preview_html {
+                Some(html) => PreviewContent::Text(html.clone()),
+                None => PreviewContent::Note("No HTML format stored for this clip.".to_string()),
+            },
+            PreviewMode::Rtf => match &self.preview_rtf {
+                Some(rtf) => PreviewContent::Text(rtf.clone()),
+                None => PreviewContent::Note("No RTF format stored for this clip.".to_string()),
+            },
+            PreviewMode::Image => match &self.preview_png {
+                Some((w, h, png)) => PreviewContent::ImageMeta {
+                    width: *w,
+                    height: *h,
+                    png_bytes: png.clone(),
+                },
+                None => PreviewContent::Note("No image format stored for this clip.".to_string()),
+            },
+        };
+    }
+
+    #[must_use]
+    pub fn preview_mode_rects(width: f32, height: f32) -> Vec<(PreviewMode, &'static str, RectF)> {
+        let preview = popup_preview_rect(width, height, true);
+        let mut x = preview.left + spacing::MD;
+        let top = preview.top + 8.0;
+        let bottom = top + 20.0;
+        let mut out = Vec::with_capacity(PreviewMode::ALL.len());
+        for mode in PreviewMode::ALL {
+            let label = mode.label();
+            let w = (label.len() as f32 * 6.8 + 14.0).max(34.0);
+            if x + w <= preview.right - spacing::MD {
+                out.push((mode, label, RectF::new(x, top, x + w, bottom)));
+            }
+            x += w + 4.0;
+        }
+        out
+    }
+
     #[must_use]
     pub fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Option<PopupHit> {
         if !self.query.is_empty() && popup_search_clear_rect(width).contains(x, y) {
@@ -751,11 +849,17 @@ impl PopupState {
         if popup_preview_toggle_rect(width, height).contains(x, y) {
             return Some(PopupHit::PreviewToggle);
         }
-        if self.preview_open
-            && self.selected_row().is_some()
-            && popup_paste_button_rect(width, height).contains(x, y)
-        {
-            return Some(PopupHit::PasteButton);
+        if self.preview_open {
+            for (mode, _, rect) in Self::preview_mode_rects(width, height) {
+                if rect.contains(x, y) {
+                    return Some(PopupHit::PreviewMode(mode));
+                }
+            }
+            if self.selected_row().is_some()
+                && popup_paste_button_rect(width, height).contains(x, y)
+            {
+                return Some(PopupHit::PasteButton);
+            }
         }
         if self.show_group_bar() {
             for (hit, _, rect) in self.group_bar_items(width) {
@@ -1661,6 +1765,7 @@ mod tests {
             raw_size_bytes: bytes,
             age_label: "1m".to_string(),
             pinned: false,
+            was_pasted: false,
             group_id: None,
         }
     }
