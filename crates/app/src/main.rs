@@ -16,10 +16,10 @@ use diptych_platform_win32::{
 };
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
-    D2dResources, FilterChip, POPUP_COMPACT_WIDTH, POPUP_HEIGHT, POPUP_ROW_HEIGHT, PopupHit,
-    PopupRow, PopupState, PreviewContent, STORAGE_HEIGHT, STORAGE_WIDTH, StorageHit, StorageRow,
-    StorageState, ThemeMode, ThemePalette, apply_dwm_chrome, create_bitmap_from_png,
-    decode_png_premul_bgra, popup_list_rect, quick_slot_index_for_vk, render_popup, render_storage,
+    D2dResources, FilterChip, POPUP_COMPACT_WIDTH, POPUP_HEIGHT, PopupHit, PopupRow, PopupState,
+    PreviewContent, STORAGE_HEIGHT, STORAGE_WIDTH, StorageHit, StorageRow, StorageState, ThemeMode,
+    ThemePalette, apply_dwm_chrome, create_bitmap_from_png, decode_png_premul_bgra,
+    quick_slot_index_for_vk, render_popup, render_storage,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1HwndRenderTarget};
@@ -449,7 +449,8 @@ fn refresh_popup_results(state: &mut AppState) {
             })
         })
         .collect();
-    state.popup.clamp_selection(visible_popup_rows(state));
+    let (w, h) = client_size(state.popup_hwnd);
+    state.popup.clamp_selection(w, h);
     request_selected_preview(state);
     queue_visible_popup_thumbs(state);
     invalidate(state.popup_hwnd);
@@ -555,7 +556,8 @@ fn show_popup(state: &mut AppState) {
     let desired_w = state.popup.desired_width() as i32;
     let desired_h = POPUP_HEIGHT as i32;
     let (px, py) = caret_or_cursor_point();
-    let (x, y) = clamp_window_to_monitor(px, py, desired_w, desired_h);
+    let (x, y) = clamp_window_to_monitor(px + 8, py + 8, desired_w, desired_h);
+    state.popup.chip = FilterChip::All;
     state.popup.query.clear();
     state.popup.selected = 0;
     state.popup.scroll_offset = 0;
@@ -582,7 +584,11 @@ fn show_popup(state: &mut AppState) {
     invalidate(state.popup_hwnd);
 }
 
-fn hide_popup(state: &AppState) {
+fn hide_popup(state: &mut AppState) {
+    state.popup.chip = FilterChip::All;
+    state.popup.query.clear();
+    state.popup.selected = 0;
+    state.popup.scroll_offset = 0;
     unsafe {
         ShowWindow(state.popup_hwnd.as_raw(), SW_HIDE);
     }
@@ -701,6 +707,7 @@ fn handle_worker_events(state: &mut AppState) {
                 state.thumb_inflight.remove(&id);
                 if state.popup_thumbs.len() >= MAX_CACHED_THUMBS {
                     state.popup_thumbs.clear();
+                    state.popup.thumb_dims.clear();
                 }
                 if state.storage_thumbs.len() >= MAX_CACHED_THUMBS {
                     state.storage_thumbs.clear();
@@ -708,6 +715,12 @@ fn handle_worker_events(state: &mut AppState) {
                 if let Some(rt) = &state.popup_rt
                     && let Some(bmp) = create_bitmap_from_png(rt, &png_bytes)
                 {
+                    // SAFETY: Valid bitmap created against `popup_rt`.
+                    let sz = unsafe { bmp.GetSize() };
+                    state
+                        .popup
+                        .thumb_dims
+                        .insert(id, (sz.width.max(1.0) as u32, sz.height.max(1.0) as u32));
                     state.popup_thumbs.insert(id, bmp);
                 }
                 if let Some(rt) = &state.storage_rt
@@ -929,13 +942,6 @@ fn client_size(hwnd: WindowHandle) -> (f32, f32) {
     ((rect.right - rect.left).max(1) as f32, (rect.bottom - rect.top).max(1) as f32)
 }
 
-fn visible_popup_rows(state: &AppState) -> usize {
-    let (w, h) = client_size(state.popup_hwnd);
-    (popup_list_rect(w, h, state.popup.preview_open).height() / POPUP_ROW_HEIGHT)
-        .floor()
-        .max(1.0) as usize
-}
-
 fn invalidate(hwnd: WindowHandle) {
     if !hwnd.is_null() {
         unsafe {
@@ -1115,15 +1121,15 @@ unsafe extern "system" fn popup_wnd_proc(
                 VK_ESCAPE => hide_popup(state),
                 VK_F3 => toggle_preview_pane(state),
                 VK_UP => {
-                    let vis = visible_popup_rows(state);
-                    state.popup.move_selection(-1, vis);
+                    let (w, h) = client_size(state.popup_hwnd);
+                    state.popup.move_selection(-1, w, h);
                     request_selected_preview(state);
                     queue_visible_popup_thumbs(state);
                     invalidate(state.popup_hwnd);
                 }
                 VK_DOWN => {
-                    let vis = visible_popup_rows(state);
-                    state.popup.move_selection(1, vis);
+                    let (w, h) = client_size(state.popup_hwnd);
+                    state.popup.move_selection(1, w, h);
                     request_selected_preview(state);
                     queue_visible_popup_thumbs(state);
                     invalidate(state.popup_hwnd);
@@ -1137,7 +1143,10 @@ unsafe extern "system" fn popup_wnd_proc(
                         });
                     }
                 }
-                key if ctrl && quick_slot_index_for_vk(key).is_some() => {
+                key if ctrl
+                    && state.popup.should_show_slots()
+                    && quick_slot_index_for_vk(key).is_some() =>
+                {
                     if let Some(slot_idx) = quick_slot_index_for_vk(key)
                         && let Some(row) = state.popup.rows.get(slot_idx)
                     {
@@ -1193,8 +1202,8 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) as i16) / 120;
             with_app(|state| {
-                let vis = visible_popup_rows(state);
-                state.popup.move_selection(-isize::from(delta), vis);
+                let (w, h) = client_size(state.popup_hwnd);
+                state.popup.move_selection(-isize::from(delta), w, h);
                 request_selected_preview(state);
                 queue_visible_popup_thumbs(state);
                 invalidate(state.popup_hwnd);
@@ -1254,7 +1263,7 @@ unsafe extern "system" fn popup_wnd_proc(
             0
         }
         WM_CLOSE => {
-            with_app(|state| hide_popup(state));
+            with_app(hide_popup);
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
