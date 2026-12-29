@@ -12,13 +12,17 @@ use crate::d2d::{
 };
 use crate::state::{
     FilterChip, POPUP_FOOTER_HEIGHT, POPUP_HEADER_HEIGHT, POPUP_SLOT_GUTTER, POPUP_TEXT_ROW_DOUBLE,
-    PopupState, PreviewContent, RectF, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT,
-    STORAGE_FOOTER_HEIGHT, STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, StorageChip, StorageState,
-    popup_chip_rects, popup_list_rect, popup_paste_button_rect, popup_preview_rect,
-    popup_preview_toggle_rect, popup_storage_link_rect, quick_slot_label, storage_chip_rects,
-    storage_delete_button_rect, storage_select_visible_rect, storage_undo_button_rect,
+    PopupState, PreviewContent, RectF, SETTINGS_FOOTER_HEIGHT, SETTINGS_HEADER_HEIGHT,
+    STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT, STORAGE_FOOTER_HEIGHT, STORAGE_ROW_HEIGHT,
+    STORAGE_SUMMARY_HEIGHT, SettingsState, StorageChip, StorageState, popup_chip_rects,
+    popup_list_rect, popup_paste_button_rect, popup_preview_rect, popup_preview_toggle_rect,
+    popup_search_rect, popup_storage_link_rect, quick_slot_label, settings_cancel_rect,
+    settings_excluded_rect, settings_hotkey_rect, settings_max_bytes_rect, settings_max_clips_rect,
+    settings_placement_rects, settings_save_rect, settings_theme_rects, settings_toggle_rect,
+    storage_chip_rects, storage_delete_button_rect, storage_select_visible_rect,
+    storage_undo_button_rect,
 };
-use crate::theme::{ThemePalette, radii, spacing};
+use crate::theme::{ThemeMode, ThemePalette, radii, spacing};
 
 pub fn render_popup(
     target: &ID2D1HwndRenderTarget,
@@ -53,7 +57,7 @@ pub fn render_popup(
         palette,
     );
 
-    let search_rect = RectF::new(spacing::SM + 32.0, 7.0, width - spacing::SM - 2.0, 37.0);
+    let search_rect = popup_search_rect(width);
     let search_fill = if palette.is_dark {
         palette.bg_sunken
     } else {
@@ -886,6 +890,320 @@ pub fn render_storage(
         } else {
             palette.text_muted
         },
+    );
+
+    unsafe {
+        let _ = target.EndDraw(None, None);
+    }
+}
+
+pub fn render_settings(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &SettingsState,
+    width: f32,
+    height: f32,
+) {
+    let clear = colorf(palette.bg_surface);
+    // SAFETY: Caller invokes `render_settings` on a live render target before presenting.
+    unsafe {
+        target.BeginDraw();
+        target.Clear(Some(&clear));
+    }
+
+    fill_rect(
+        target,
+        RectF::new(0.0, 0.0, width, SETTINGS_HEADER_HEIGHT),
+        palette.bg_elevated,
+    );
+    draw_line(
+        target,
+        0.0,
+        SETTINGS_HEADER_HEIGHT,
+        width,
+        SETTINGS_HEADER_HEIGHT,
+        palette.border_subtle,
+    );
+    draw_text(
+        target,
+        res,
+        "Settings",
+        RectF::new(spacing::LG, 0.0, 200.0, SETTINGS_HEADER_HEIGHT),
+        TextStyle::Title,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    draw_text(
+        target,
+        res,
+        "Saved to config.toml",
+        RectF::new(width - 200.0, 0.0, width - spacing::LG, SETTINGS_HEADER_HEIGHT),
+        TextStyle::Meta,
+        TextAlign::Trailing,
+        palette.text_muted,
+    );
+
+    draw_text(
+        target,
+        res,
+        "Global hotkey",
+        RectF::new(spacing::LG, 64.0, 166.0, 94.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    let hk_rect = settings_hotkey_rect(width);
+    fill_round(
+        target,
+        hk_rect,
+        radii::BUTTON,
+        if state.recording_hotkey {
+            palette.accent_tint
+        } else if palette.is_dark {
+            palette.bg_sunken
+        } else {
+            palette.bg_elevated
+        },
+    );
+    stroke_round(
+        target,
+        hk_rect,
+        radii::BUTTON,
+        if state.recording_hotkey { 1.5 } else { 1.0 },
+        if state.recording_hotkey {
+            palette.accent_ring
+        } else {
+            palette.border_strong
+        },
+    );
+    let hk_text = if state.recording_hotkey {
+        "Press new shortcut (Esc to cancel)..."
+    } else {
+        state.hotkey_label.as_str()
+    };
+    draw_text(
+        target,
+        res,
+        hk_text,
+        RectF::new(hk_rect.left + 10.0, hk_rect.top, hk_rect.right - 10.0, hk_rect.bottom),
+        TextStyle::Body,
+        TextAlign::Center,
+        if state.recording_hotkey {
+            palette.accent_tint_text
+        } else {
+            palette.text_primary
+        },
+    );
+    if let Some(err) = &state.hotkey_error {
+        draw_text(
+            target,
+            res,
+            err,
+            RectF::new(172.0, 96.0, width - spacing::LG, 114.0),
+            TextStyle::Meta,
+            TextAlign::Leading,
+            palette.danger,
+        );
+    }
+
+    draw_text(
+        target,
+        res,
+        "Theme",
+        RectF::new(spacing::LG, 120.0, 166.0, 146.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    for (mode, rect) in settings_theme_rects() {
+        let label = match mode {
+            ThemeMode::System => "System",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::Light => "Light",
+        };
+        draw_chip(target, res, rect, label, state.theme == mode, palette);
+    }
+
+    draw_text(
+        target,
+        res,
+        "Popup placement",
+        RectF::new(spacing::LG, 158.0, 166.0, 184.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    for (choice, rect) in settings_placement_rects() {
+        draw_chip(
+            target,
+            res,
+            rect,
+            choice.label(),
+            state.placement == choice,
+            palette,
+        );
+    }
+
+    let toggles = [
+        (state.autostart, "Start Diptych with Windows"),
+        (
+            state.hide_on_hotkey_if_visible,
+            "Hide popup on hotkey if already open",
+        ),
+        (state.paste_after_select, "Paste immediately after selection"),
+        (
+            state.update_order_on_paste,
+            "Move pasted clip to top of list",
+        ),
+    ];
+    for (i, (checked, label)) in toggles.into_iter().enumerate() {
+        let row = settings_toggle_rect(i, width);
+        let box_rect = RectF::new(row.left, row.top + 3.0, row.left + 18.0, row.top + 21.0);
+        if checked {
+            fill_round(target, box_rect, 4.0, palette.accent_solid);
+            draw_text(
+                target,
+                res,
+                "✓",
+                box_rect,
+                TextStyle::Meta,
+                TextAlign::Center,
+                palette.on_accent,
+            );
+        } else {
+            stroke_round(target, box_rect, 4.0, 1.5, palette.border_strong);
+        }
+        draw_text(
+            target,
+            res,
+            label,
+            RectF::new(box_rect.right + 10.0, row.top, row.right, row.bottom),
+            TextStyle::Body,
+            TextAlign::Leading,
+            palette.text_primary,
+        );
+    }
+
+    let clips_rect = settings_max_clips_rect(width);
+    fill_round(target, clips_rect, radii::BUTTON, palette.bg_elevated);
+    stroke_round(target, clips_rect, radii::BUTTON, 1.0, palette.border_strong);
+    draw_text(
+        target,
+        res,
+        &state.max_clips_label(),
+        RectF::new(clips_rect.left + 8.0, clips_rect.top, clips_rect.right - 8.0, clips_rect.bottom),
+        TextStyle::Meta,
+        TextAlign::Center,
+        palette.text_primary,
+    );
+
+    let bytes_rect = settings_max_bytes_rect(width);
+    fill_round(target, bytes_rect, radii::BUTTON, palette.bg_elevated);
+    stroke_round(target, bytes_rect, radii::BUTTON, 1.0, palette.border_strong);
+    draw_text(
+        target,
+        res,
+        &state.max_bytes_label(),
+        RectF::new(bytes_rect.left + 8.0, bytes_rect.top, bytes_rect.right - 8.0, bytes_rect.bottom),
+        TextStyle::Meta,
+        TextAlign::Center,
+        palette.text_primary,
+    );
+
+    draw_text(
+        target,
+        res,
+        "Excluded apps (semicolon-separated, e.g. KeePass.exe; 1Password.exe)",
+        RectF::new(spacing::LG, 372.0, width - spacing::LG, 392.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_secondary,
+    );
+    let excl_rect = settings_excluded_rect(width);
+    fill_round(
+        target,
+        excl_rect,
+        radii::BUTTON,
+        if palette.is_dark {
+            palette.bg_sunken
+        } else {
+            palette.bg_surface
+        },
+    );
+    stroke_round(
+        target,
+        excl_rect,
+        radii::BUTTON,
+        if state.editing_excluded { 1.5 } else { 1.0 },
+        if state.editing_excluded {
+            palette.accent_ring
+        } else {
+            palette.border_strong
+        },
+    );
+    let (excl_text, excl_color) = if state.excluded_apps.is_empty() {
+        (
+            if state.editing_excluded {
+                "Type exe name..."
+            } else {
+                "None (click to edit)"
+            },
+            palette.text_muted,
+        )
+    } else {
+        (state.excluded_apps.as_str(), palette.text_primary)
+    };
+    draw_text(
+        target,
+        res,
+        excl_text,
+        RectF::new(excl_rect.left + 10.0, excl_rect.top, excl_rect.right - 10.0, excl_rect.bottom),
+        TextStyle::Body,
+        TextAlign::Leading,
+        excl_color,
+    );
+
+    let footer_top = height - SETTINGS_FOOTER_HEIGHT;
+    fill_rect(
+        target,
+        RectF::new(0.0, footer_top, width, height),
+        palette.bg_elevated,
+    );
+    draw_line(target, 0.0, footer_top, width, footer_top, palette.border_subtle);
+    draw_text(
+        target,
+        res,
+        &state.config_path,
+        RectF::new(spacing::LG, footer_top, width - 208.0, height),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_muted,
+    );
+
+    let cancel_rect = settings_cancel_rect(width, height);
+    fill_round(target, cancel_rect, radii::BUTTON, palette.bg_surface);
+    stroke_round(target, cancel_rect, radii::BUTTON, 1.0, palette.border_strong);
+    draw_text(
+        target,
+        res,
+        "Cancel",
+        cancel_rect,
+        TextStyle::Body,
+        TextAlign::Center,
+        palette.text_primary,
+    );
+
+    let save_rect = settings_save_rect(width, height);
+    fill_round(target, save_rect, radii::BUTTON, palette.accent_solid);
+    draw_text(
+        target,
+        res,
+        "Save",
+        save_rect,
+        TextStyle::BodyStrong,
+        TextAlign::Center,
+        palette.on_accent,
     );
 
     unsafe {

@@ -661,6 +661,241 @@ pub fn storage_undo_button_rect(width: f32, height: f32) -> RectF {
     )
 }
 
+pub const SETTINGS_WIDTH: f32 = 500.0;
+pub const SETTINGS_HEIGHT: f32 = 486.0;
+pub const SETTINGS_HEADER_HEIGHT: f32 = 48.0;
+pub const SETTINGS_FOOTER_HEIGHT: f32 = 48.0;
+
+pub const MAX_CLIP_PRESETS: [Option<usize>; 5] = [
+    Some(5_000),
+    Some(10_000),
+    Some(25_000),
+    Some(50_000),
+    None,
+];
+pub const MAX_BYTES_PRESETS: [Option<u64>; 5] = [
+    Some(512 * 1024 * 1024),
+    Some(1024 * 1024 * 1024),
+    Some(2 * 1024 * 1024 * 1024),
+    Some(5 * 1024 * 1024 * 1024),
+    None,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlacementChoice {
+    #[default]
+    Caret,
+    Cursor,
+    Center,
+    Previous,
+}
+
+impl PlacementChoice {
+    pub const ALL: [Self; 4] = [Self::Caret, Self::Cursor, Self::Center, Self::Previous];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Caret => "Caret",
+            Self::Cursor => "Cursor",
+            Self::Center => "Center",
+            Self::Previous => "Previous",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsHit {
+    HotkeyButton,
+    Theme(crate::theme::ThemeMode),
+    Placement(PlacementChoice),
+    ToggleAutostart,
+    ToggleHideOnHotkey,
+    TogglePasteAfterSelect,
+    ToggleUpdateOrderOnPaste,
+    CycleMaxClips,
+    CycleMaxBytes,
+    ExcludedAppsInput,
+    Cancel,
+    Save,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SettingsState {
+    pub hotkey_label: String,
+    pub recording_hotkey: bool,
+    pub hotkey_error: Option<String>,
+    pub theme: crate::theme::ThemeMode,
+    pub placement: PlacementChoice,
+    pub autostart: bool,
+    pub hide_on_hotkey_if_visible: bool,
+    pub paste_after_select: bool,
+    pub update_order_on_paste: bool,
+    pub max_clips: Option<usize>,
+    pub max_total_bytes: Option<u64>,
+    pub excluded_apps: String,
+    pub editing_excluded: bool,
+    pub config_path: String,
+}
+
+impl SettingsState {
+    pub fn cycle_max_clips(&mut self) {
+        let next = MAX_CLIP_PRESETS
+            .iter()
+            .position(|&p| p == self.max_clips)
+            .map_or(0, |i| (i + 1) % MAX_CLIP_PRESETS.len());
+        self.max_clips = MAX_CLIP_PRESETS[next];
+    }
+
+    pub fn cycle_max_bytes(&mut self) {
+        let next = MAX_BYTES_PRESETS
+            .iter()
+            .position(|&p| p == self.max_total_bytes)
+            .map_or(0, |i| (i + 1) % MAX_BYTES_PRESETS.len());
+        self.max_total_bytes = MAX_BYTES_PRESETS[next];
+    }
+
+    #[must_use]
+    pub fn max_clips_label(&self) -> String {
+        match self.max_clips {
+            Some(n) => format!("Max clips: {n}"),
+            None => "Max clips: Unlimited".to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn max_bytes_label(&self) -> String {
+        match self.max_total_bytes {
+            Some(b) => format!("Max storage: {}", format_bytes(b)),
+            None => "Max storage: Unlimited".to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Option<SettingsHit> {
+        if settings_hotkey_rect(width).contains(x, y) {
+            return Some(SettingsHit::HotkeyButton);
+        }
+        for (mode, rect) in settings_theme_rects() {
+            if rect.contains(x, y) {
+                return Some(SettingsHit::Theme(mode));
+            }
+        }
+        for (choice, rect) in settings_placement_rects() {
+            if rect.contains(x, y) {
+                return Some(SettingsHit::Placement(choice));
+            }
+        }
+        let toggles = [
+            (settings_toggle_rect(0, width), SettingsHit::ToggleAutostart),
+            (settings_toggle_rect(1, width), SettingsHit::ToggleHideOnHotkey),
+            (settings_toggle_rect(2, width), SettingsHit::TogglePasteAfterSelect),
+            (settings_toggle_rect(3, width), SettingsHit::ToggleUpdateOrderOnPaste),
+        ];
+        for (rect, hit) in toggles {
+            if rect.contains(x, y) {
+                return Some(hit);
+            }
+        }
+        if settings_max_clips_rect(width).contains(x, y) {
+            return Some(SettingsHit::CycleMaxClips);
+        }
+        if settings_max_bytes_rect(width).contains(x, y) {
+            return Some(SettingsHit::CycleMaxBytes);
+        }
+        if settings_excluded_rect(width).contains(x, y) {
+            return Some(SettingsHit::ExcludedAppsInput);
+        }
+        if settings_cancel_rect(width, height).contains(x, y) {
+            return Some(SettingsHit::Cancel);
+        }
+        if settings_save_rect(width, height).contains(x, y) {
+            return Some(SettingsHit::Save);
+        }
+        None
+    }
+}
+
+#[must_use]
+pub fn popup_search_rect(width: f32) -> RectF {
+    RectF::new(spacing::SM + 32.0, 7.0, width - spacing::SM - 2.0, 37.0)
+}
+
+#[must_use]
+pub fn is_popup_header_drag(width: f32, x: f32, y: f32) -> bool {
+    if !(0.0..=POPUP_HEADER_HEIGHT).contains(&y) {
+        return false;
+    }
+    if popup_search_rect(width).contains(x, y) {
+        return false;
+    }
+    !popup_chip_rects().into_iter().any(|(_, r)| r.contains(x, y))
+}
+
+#[must_use]
+pub fn settings_hotkey_rect(width: f32) -> RectF {
+    RectF::new(172.0, 64.0, (width - spacing::LG).max(280.0), 94.0)
+}
+
+#[must_use]
+pub fn settings_theme_rects() -> [(crate::theme::ThemeMode, RectF); 3] {
+    use crate::theme::ThemeMode;
+    let modes = [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light];
+    let mut x = 172.0;
+    modes.map(|m| {
+        let w = 74.0;
+        let rect = RectF::new(x, 120.0, x + w, 146.0);
+        x += w + 8.0;
+        (m, rect)
+    })
+}
+
+#[must_use]
+pub fn settings_placement_rects() -> [(PlacementChoice, RectF); 4] {
+    let mut x = 172.0;
+    PlacementChoice::ALL.map(|p| {
+        let w = 72.0;
+        let rect = RectF::new(x, 158.0, x + w, 184.0);
+        x += w + 6.0;
+        (p, rect)
+    })
+}
+
+#[must_use]
+pub fn settings_toggle_rect(index: usize, width: f32) -> RectF {
+    let top = 202.0 + index as f32 * 30.0;
+    RectF::new(spacing::LG, top, (width - spacing::LG).max(200.0), top + 24.0)
+}
+
+#[must_use]
+pub fn settings_max_clips_rect(width: f32) -> RectF {
+    let mid = ((width - spacing::LG * 2.0 - 10.0) * 0.5).max(120.0);
+    RectF::new(spacing::LG, 334.0, spacing::LG + mid, 362.0)
+}
+
+#[must_use]
+pub fn settings_max_bytes_rect(width: f32) -> RectF {
+    let left = settings_max_clips_rect(width).right + 10.0;
+    RectF::new(left, 334.0, (width - spacing::LG).max(left + 100.0), 362.0)
+}
+
+#[must_use]
+pub fn settings_excluded_rect(width: f32) -> RectF {
+    RectF::new(spacing::LG, 394.0, (width - spacing::LG).max(200.0), 424.0)
+}
+
+#[must_use]
+pub fn settings_save_rect(width: f32, height: f32) -> RectF {
+    let top = height - SETTINGS_FOOTER_HEIGHT + 8.0;
+    RectF::new(width - spacing::LG - 88.0, top, width - spacing::LG, top + 32.0)
+}
+
+#[must_use]
+pub fn settings_cancel_rect(width: f32, height: f32) -> RectF {
+    let save = settings_save_rect(width, height);
+    RectF::new(save.left - 8.0 - 80.0, save.top, save.left - 8.0, save.bottom)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,6 +994,44 @@ mod tests {
 
         state.preview_open = true;
         assert_eq!(state.desired_width(), POPUP_EXPANDED_WIDTH);
+    }
+
+    #[test]
+    fn header_drag_excludes_search_and_chips() {
+        assert!(is_popup_header_drag(POPUP_COMPACT_WIDTH, 16.0, 18.0));
+        assert!(is_popup_header_drag(POPUP_COMPACT_WIDTH, 340.0, 56.0));
+        assert!(!is_popup_header_drag(POPUP_COMPACT_WIDTH, 160.0, 20.0));
+        let first_chip = popup_chip_rects()[0].1;
+        assert!(!is_popup_header_drag(
+            POPUP_COMPACT_WIDTH,
+            first_chip.left + 4.0,
+            first_chip.top + 4.0
+        ));
+        assert!(!is_popup_header_drag(POPUP_COMPACT_WIDTH, 16.0, POPUP_HEADER_HEIGHT + 10.0));
+    }
+
+    #[test]
+    fn settings_hit_test_and_presets_cycle() {
+        let mut s = SettingsState {
+            max_clips: Some(25_000),
+            max_total_bytes: Some(1024 * 1024 * 1024),
+            ..SettingsState::default()
+        };
+        s.cycle_max_clips();
+        assert_eq!(s.max_clips, Some(50_000));
+        s.cycle_max_bytes();
+        assert_eq!(s.max_total_bytes, Some(2 * 1024 * 1024 * 1024));
+
+        let save = settings_save_rect(SETTINGS_WIDTH, SETTINGS_HEIGHT);
+        assert_eq!(
+            s.hit_test(SETTINGS_WIDTH, SETTINGS_HEIGHT, save.left + 8.0, save.top + 8.0),
+            Some(SettingsHit::Save)
+        );
+        let hk = settings_hotkey_rect(SETTINGS_WIDTH);
+        assert_eq!(
+            s.hit_test(SETTINGS_WIDTH, SETTINGS_HEIGHT, hk.left + 8.0, hk.top + 8.0),
+            Some(SettingsHit::HotkeyButton)
+        );
     }
 
     #[test]
