@@ -24,4 +24,6 @@ pub use retention::{
     plan_retention,
 };
 pub use search::{SearchHit, SearchIndex, SearchMode, SearchQuery, SearchResult};
-pub use transforms::{TextTransform, apply_text_transform};
+pub use transforms::{
+    TextTransform, apply_text_transform, base64_encode, html_to_plain_text, png_to_html_img_tag,
+};

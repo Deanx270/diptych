@@ -170,6 +170,159 @@ fn slugify(text: &str) -> String {
     out
 }
 
+/// Converts a Windows `HTML Format` or raw HTML snippet into readable plain text.
+#[must_use]
+pub fn html_to_plain_text(html: &str) -> String {
+    let body = extract_html_fragment(html).unwrap_or(html);
+    let mut no_blocks = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(idx) = rest.find('<') {
+        no_blocks.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        let lower = after.to_ascii_lowercase();
+        if lower.starts_with("<!--")
+            && let Some(end) = after.find("-->")
+        {
+            rest = &after[end + 3..];
+            continue;
+        }
+        if lower.starts_with("<script")
+            && let Some(end) = lower.find("</script>")
+        {
+            rest = &after[end + 9..];
+            continue;
+        }
+        if lower.starts_with("<style")
+            && let Some(end) = lower.find("</style>")
+        {
+            rest = &after[end + 8..];
+            continue;
+        }
+        if lower.starts_with("<head")
+            && let Some(end) = lower.find("</head>")
+        {
+            rest = &after[end + 7..];
+            continue;
+        }
+        if let Some(end) = after.find('>') {
+            let tag = &lower[1..end];
+            let name = tag
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if matches!(name, "br" | "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4") {
+                no_blocks.push('\n');
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    no_blocks.push_str(rest);
+
+    let decoded = decode_html_entities(&no_blocks);
+    decoded
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+fn extract_html_fragment(raw: &str) -> Option<&str> {
+    let start = parse_cf_html_offset(raw, "StartFragment:")?;
+    let end = parse_cf_html_offset(raw, "EndFragment:")?;
+    let bytes = raw.as_bytes();
+    if start < end && end <= bytes.len() && raw.is_char_boundary(start) && raw.is_char_boundary(end)
+    {
+        Some(&raw[start..end])
+    } else {
+        None
+    }
+}
+
+fn parse_cf_html_offset(raw: &str, key: &str) -> Option<usize> {
+    let pos = raw.find(key)?;
+    raw[pos + key.len()..]
+        .lines()
+        .next()?
+        .trim()
+        .parse::<usize>()
+        .ok()
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';')
+            && semi <= 12
+        {
+            let entity = &after[1..semi];
+            let replacement = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" | "#39" => Some('\''),
+                "nbsp" => Some(' '),
+                e if e.starts_with("#x") || e.starts_with("#X") => {
+                    u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32)
+                }
+                e if e.starts_with('#') => e[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = replacement {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Encodes raw bytes as standard RFC 4648 Base64 without line wrapping.
+#[must_use]
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Formats raw PNG bytes as a self-contained HTML `<img>` data-URI tag.
+#[must_use]
+pub fn png_to_html_img_tag(png_bytes: &[u8]) -> String {
+    format!(
+        "<img src=\"data:image/png;base64,{}\" alt=\"image\">",
+        base64_encode(png_bytes)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +366,18 @@ mod tests {
         assert_eq!(
             apply_text_transform(r"E:\Docs\file.png", TextTransform::PosixifyPaths),
             "E:/Docs/file.png"
+        );
+    }
+
+    #[test]
+    fn converts_html_to_plain_text_and_encodes_data_uri() {
+        let html = "<html><head><style>p{}</style></head><body><p>Hello &amp; <b>world</b>!</p><div>Line&nbsp;2&#33;</div></body></html>";
+        assert_eq!(html_to_plain_text(html), "Hello & world!\r\nLine 2!");
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_encode(b"M"), "TQ==");
+        assert_eq!(
+            png_to_html_img_tag(b"png"),
+            "<img src=\"data:image/png;base64,cG5n\" alt=\"image\">"
         );
     }
 }
