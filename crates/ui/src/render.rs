@@ -528,13 +528,15 @@ pub fn render_popup(
                 }
                 ClipKind::Text | ClipKind::Files => {
                     let (style, text_rect) = if row_rect.height() >= POPUP_TEXT_ROW_DOUBLE - 1.0 {
+                        let pad = ((row_rect.height() - f32::from(state.effective_lines_per_clip()) * 18.0) * 0.5)
+                            .max(4.0);
                         (
                             TextStyle::BodyWrap,
                             RectF::new(
                                 content_left,
-                                row_rect.top + 7.0,
+                                row_rect.top + pad,
                                 content_right,
-                                row_rect.bottom - 7.0,
+                                row_rect.bottom - pad,
                             ),
                         )
                     } else {

@@ -269,6 +269,7 @@ pub struct PopupState {
     pub multi_selected: HashSet<ClipId>,
     pub scroll_offset: usize,
     pub wheel_accum: i32,
+    pub lines_per_clip: u8,
     pub scrollbar_dragging: bool,
     pub scrollbar_drag_offset_y: f32,
     pub search_focused: bool,
@@ -541,6 +542,15 @@ impl PopupState {
     }
 
     #[must_use]
+    pub fn effective_lines_per_clip(&self) -> u8 {
+        if self.lines_per_clip == 0 {
+            2
+        } else {
+            self.lines_per_clip.clamp(1, 5)
+        }
+    }
+
+    #[must_use]
     pub fn row_height(&self, row: &PopupRow, list_width: f32) -> f32 {
         match row.kind {
             ClipKind::Image | ClipKind::Mixed => {
@@ -556,10 +566,11 @@ impl PopupState {
             }
             ClipKind::Video => POPUP_IMG_ROW_MAX.min(54.0),
             ClipKind::Text => {
-                if row.preview.chars().count() > 46 {
-                    POPUP_TEXT_ROW_DOUBLE
-                } else {
+                let lines = self.effective_lines_per_clip();
+                if lines <= 1 || row.preview.chars().count() <= 46 {
                     POPUP_TEXT_ROW_SINGLE
+                } else {
+                    14.0 + f32::from(lines) * 18.0
                 }
             }
             ClipKind::Files => POPUP_TEXT_ROW_SINGLE,
