@@ -94,6 +94,7 @@ pub struct AppConfig {
     pub hide_on_hotkey_if_visible: bool,
     pub paste_after_select: bool,
     pub update_order_on_paste: bool,
+    pub multi_paste_separator: String,
     pub data_dir: Option<PathBuf>,
     pub max_total_bytes: Option<u64>,
     pub max_clips: Option<usize>,
@@ -118,6 +119,7 @@ impl Default for AppConfig {
             hide_on_hotkey_if_visible: true,
             paste_after_select: true,
             update_order_on_paste: true,
+            multi_paste_separator: "[LF]".to_string(),
             data_dir: None,
             max_total_bytes: Some(1024 * 1024 * 1024),
             max_clips: Some(25_000),
@@ -188,6 +190,13 @@ impl AppConfig {
         let tmp = path.with_extension("toml.tmp");
         fs::write(&tmp, body)?;
         fs::rename(&tmp, path)
+    }
+
+    #[must_use]
+    pub fn resolved_multi_paste_separator(&self) -> String {
+        self.multi_paste_separator
+            .replace("[LF]", "\r\n")
+            .replace("[TAB]", "\t")
     }
 
     #[must_use]

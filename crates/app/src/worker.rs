@@ -75,6 +75,12 @@ pub enum WorkerJob {
         target_hwnd: WindowHandle,
         update_order: bool,
     },
+    PrepareMultiPaste {
+        ids: Vec<ClipId>,
+        separator: String,
+        target_hwnd: WindowHandle,
+        update_order: bool,
+    },
     UpdatePolicies {
         format_policy: FormatPolicy,
         retention_policy: RetentionPolicy,
@@ -82,6 +88,8 @@ pub enum WorkerJob {
     DeleteClips(Vec<ClipId>),
     DeleteUnusedClips,
     ExportClip(ClipId),
+    BackupDatabase,
+    CompactDatabase,
     RunRetention,
     Shutdown,
 }
@@ -501,6 +509,89 @@ impl WorkerHandle {
                             Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err)),
                         }
                     }
+                    WorkerJob::PrepareMultiPaste {
+                        ids,
+                        separator,
+                        target_hwnd,
+                        update_order,
+                    } => {
+                        let mut parts = Vec::with_capacity(ids.len());
+                        let mut touched = Vec::new();
+                        for id in ids {
+                            if let Ok(raw) =
+                                store.read_format_bytes(id, &FormatId::new(FormatId::UNICODE_TEXT))
+                                && let Some(text) = diptych_capture::decode_utf16_le_text(&raw)
+                            {
+                                parts.push(text);
+                                touched.push(id);
+                            }
+                        }
+                        if !parts.is_empty() {
+                            if update_order {
+                                let now = now_unix_ms();
+                                for id in touched {
+                                    let _ = store.touch_last_used(id, now);
+                                }
+                            }
+                            let joined = parts.join(&separator);
+                            let mut wide: Vec<u8> =
+                                joined.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                            wide.extend_from_slice(&[0, 0]);
+                            emit(
+                                &evt_tx,
+                                notify_hwnd,
+                                WorkerEvent::PasteReady {
+                                    target_hwnd,
+                                    formats: vec![(FormatId::new(FormatId::UNICODE_TEXT), wide)],
+                                },
+                            );
+                        } else {
+                            emit(
+                                &evt_tx,
+                                notify_hwnd,
+                                WorkerEvent::Error(
+                                    "Selected clips contain no text to join.".to_string(),
+                                ),
+                            );
+                        }
+                    }
+                    WorkerJob::BackupDatabase => {
+                        let backup_dir = store
+                            .db_path()
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join("backups");
+                        let unix_secs = now_unix_ms() / 1000;
+                        match store.backup_database(&backup_dir, unix_secs) {
+                            Ok(dest) => {
+                                let name = dest
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("backup.db");
+                                emit(
+                                    &evt_tx,
+                                    notify_hwnd,
+                                    WorkerEvent::Status(format!("Backed up to backups\\{name}")),
+                                );
+                            }
+                            Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                        }
+                    }
+                    WorkerJob::CompactDatabase => match store.checkpoint_and_vacuum() {
+                        Ok(()) => {
+                            if let Ok(summary) = store.storage_summary() {
+                                emit(
+                                    &evt_tx,
+                                    notify_hwnd,
+                                    WorkerEvent::Status(format!(
+                                        "Compacted DB ({})",
+                                        diptych_core::format_bytes(summary.sqlite_bytes)
+                                    )),
+                                );
+                            }
+                        }
+                        Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                    },
                     WorkerJob::UpdatePolicies {
                         format_policy: next_fmt,
                         retention_policy: next_ret,

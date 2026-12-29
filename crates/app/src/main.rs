@@ -78,6 +78,8 @@ const MENU_THEME_DARK: usize = 1005;
 const MENU_THEME_LIGHT: usize = 1006;
 const MENU_RETENTION: usize = 1007;
 const MENU_DELETE_UNUSED: usize = 1010;
+const MENU_BACKUP_DB: usize = 1011;
+const MENU_COMPACT_DB: usize = 1012;
 const MENU_SETTINGS: usize = 1009;
 const MENU_QUIT: usize = 1008;
 
@@ -832,6 +834,7 @@ fn show_popup(state: &mut AppState, mode: PopupAnchorMode) {
     state.popup.chip = FilterChip::All;
     state.popup.query.clear();
     state.popup.selected = 0;
+    state.popup.clear_multi_select();
     state.popup.scroll_offset = 0;
     state.popup.wheel_accum = 0;
     state.popup.scrollbar_dragging = false;
@@ -866,6 +869,7 @@ fn hide_popup(state: &mut AppState) {
     state.popup.chip = FilterChip::All;
     state.popup.query.clear();
     state.popup.selected = 0;
+    state.popup.clear_multi_select();
     state.popup.scroll_offset = 0;
     state.popup.search_focused = false;
     state.popup.caret_visible = false;
@@ -1568,6 +1572,8 @@ fn show_tray_menu(state: &mut AppState) {
         );
         add(MENU_RETENTION, "Run Retention Now", MF_STRING);
         add(MENU_DELETE_UNUSED, "Delete Unused Clips", MF_STRING);
+        add(MENU_BACKUP_DB, "Backup Database", MF_STRING);
+        add(MENU_COMPACT_DB, "Compact Database", MF_STRING);
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         add(MENU_QUIT, "Quit", MF_STRING);
 
@@ -1746,6 +1752,16 @@ unsafe extern "system" fn msg_wnd_proc(
                 }
                 MENU_RETENTION => state.worker.send(WorkerJob::RunRetention),
                 MENU_DELETE_UNUSED => state.worker.send(WorkerJob::DeleteUnusedClips),
+                MENU_BACKUP_DB => {
+                    state.popup.status_hint = Some("Backing up database...".to_string());
+                    state.storage.status_message = Some("Backing up database...".to_string());
+                    state.worker.send(WorkerJob::BackupDatabase);
+                }
+                MENU_COMPACT_DB => {
+                    state.popup.status_hint = Some("Compacting database...".to_string());
+                    state.storage.status_message = Some("Compacting database...".to_string());
+                    state.worker.send(WorkerJob::CompactDatabase);
+                }
                 MENU_QUIT => unsafe { PostQuitMessage(0) },
                 _ => {}
             });
@@ -1929,14 +1945,24 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
                 VK_UP => {
                     let (w, h) = client_size(state.popup_hwnd);
-                    state.popup.move_selection(-1, w, h);
+                    if shift {
+                        state.popup.extend_selection(-1, w, h);
+                    } else {
+                        state.popup.clear_multi_select();
+                        state.popup.move_selection(-1, w, h);
+                    }
                     request_selected_preview(state);
                     queue_visible_popup_thumbs(state);
                     invalidate(state.popup_hwnd);
                 }
                 VK_DOWN => {
                     let (w, h) = client_size(state.popup_hwnd);
-                    state.popup.move_selection(1, w, h);
+                    if shift {
+                        state.popup.extend_selection(1, w, h);
+                    } else {
+                        state.popup.clear_multi_select();
+                        state.popup.move_selection(1, w, h);
+                    }
                     request_selected_preview(state);
                     queue_visible_popup_thumbs(state);
                     invalidate(state.popup_hwnd);
@@ -1973,9 +1999,17 @@ unsafe extern "system" fn popup_wnd_proc(
                     invalidate(state.popup_hwnd);
                 }
                 VK_RETURN => {
-                    if let Some(row) = state.popup.selected_row() {
+                    let ids = state.popup.selected_ids();
+                    if ids.len() >= 2 {
+                        state.worker.send(WorkerJob::PrepareMultiPaste {
+                            ids,
+                            separator: state.config.resolved_multi_paste_separator(),
+                            target_hwnd: state.last_foreground,
+                            update_order: state.config.update_order_on_paste,
+                        });
+                    } else if let Some(id) = ids.into_iter().next() {
                         state.worker.send(WorkerJob::PreparePaste {
-                            id: row.id,
+                            id,
                             plain_text: shift,
                             transform: None,
                             target_hwnd: state.last_foreground,
@@ -2274,15 +2308,29 @@ unsafe extern "system" fn popup_wnd_proc(
                             }
                         }
                         PopupHit::Row(idx) => {
+                            let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
                             state.popup.search_focused = true;
-                            state.popup.selected = idx;
+                            if ctrl {
+                                state.popup.toggle_multi_select(idx);
+                            } else {
+                                state.popup.clear_multi_select();
+                                state.popup.selected = idx;
+                            }
                             request_selected_preview(state);
                             invalidate(state.popup_hwnd);
                         }
                         PopupHit::PasteButton => {
-                            if let Some(row) = state.popup.selected_row() {
+                            let ids = state.popup.selected_ids();
+                            if ids.len() >= 2 {
+                                state.worker.send(WorkerJob::PrepareMultiPaste {
+                                    ids,
+                                    separator: state.config.resolved_multi_paste_separator(),
+                                    target_hwnd: state.last_foreground,
+                                    update_order: state.config.update_order_on_paste,
+                                });
+                            } else if let Some(id) = ids.into_iter().next() {
                                 state.worker.send(WorkerJob::PreparePaste {
-                                    id: row.id,
+                                    id,
                                     plain_text: false,
                                     transform: None,
                                     target_hwnd: state.last_foreground,
