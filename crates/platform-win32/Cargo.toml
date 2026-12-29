@@ -8,6 +8,12 @@ repository.workspace = true
 
 [dependencies]
 diptych-core = { path = "../core" }
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_UI_Accessibility",
+] }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

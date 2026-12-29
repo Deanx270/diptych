@@ -33,6 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::error::Win32Error;
+use crate::uia::uia_caret_point;
 
 const DRIVE_FIXED: u32 = 3;
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -199,6 +200,10 @@ pub fn caret_or_cursor_point() -> (i32, i32) {
 }
 
 fn caret_point() -> Option<(i32, i32)> {
+    win32_caret_point().or_else(uia_caret_point)
+}
+
+fn win32_caret_point() -> Option<(i32, i32)> {
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()

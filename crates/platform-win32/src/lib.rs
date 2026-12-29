@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod error;
+mod uia;
 pub mod window;
 
 pub use clipboard::{

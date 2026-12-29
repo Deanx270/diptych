@@ -122,6 +122,7 @@ name = "diptych-platform-win32"
 version = "0.1.0"
 dependencies = [
  "diptych-core",
+ "windows",
  "windows-sys 0.101.0",
 ]
 
