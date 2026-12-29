@@ -7,6 +7,7 @@ pub mod hash;
 pub mod model;
 pub mod retention;
 pub mod search;
+pub mod transforms;
 
 pub use format_policy::{
     CapturePlan, CaptureSkipReason, FormatDecision, FormatDisposition, FormatOffer, FormatPolicy,
@@ -23,3 +24,4 @@ pub use retention::{
     plan_retention,
 };
 pub use search::{SearchHit, SearchIndex, SearchMode, SearchQuery, SearchResult};
+pub use transforms::{TextTransform, apply_text_transform};
