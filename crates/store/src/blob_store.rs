@@ -11,6 +11,7 @@ use crate::error::StoreError;
 
 const TMP_DIR_NAME: &str = ".tmp";
 const ZSTD_LEVEL: i32 = 3;
+const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,10 +165,12 @@ impl BlobStore {
     }
 
     pub fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, StoreError> {
+        validate_blob_rel_path(rel_path)?;
         Ok(fs::read(self.full_path(rel_path))?)
     }
 
     pub fn remove(&self, rel_path: &str) -> Result<u64, StoreError> {
+        validate_blob_rel_path(rel_path)?;
         let full = self.full_path(rel_path);
         match fs::metadata(&full) {
             Ok(meta) => {
@@ -182,7 +185,7 @@ impl BlobStore {
 
     #[must_use]
     pub fn exists(&self, rel_path: &str) -> bool {
-        self.full_path(rel_path).exists()
+        validate_blob_rel_path(rel_path).is_ok() && self.full_path(rel_path).exists()
     }
 
     #[must_use]
@@ -282,12 +285,42 @@ pub fn decode_payload(data: &[u8], codec: StoredCodec) -> Result<Vec<u8>, StoreE
     match codec {
         StoredCodec::Raw => Ok(data.to_vec()),
         StoredCodec::Zstd => {
-            let mut decoder = zstd::Decoder::new(data)?;
+            let decoder = zstd::Decoder::new(data)?;
             let mut out = Vec::new();
-            decoder.read_to_end(&mut out)?;
+            decoder
+                .take(MAX_DECOMPRESSED_BYTES as u64 + 1)
+                .read_to_end(&mut out)?;
+            if out.len() > MAX_DECOMPRESSED_BYTES {
+                return Err(StoreError::InvalidData(
+                    "decompressed payload exceeds safety limit".to_string(),
+                ));
+            }
             Ok(out)
         }
     }
+}
+
+fn validate_blob_rel_path(rel_path: &str) -> Result<(), StoreError> {
+    if rel_path.contains('\\') || rel_path.contains(':') || !rel_path.starts_with("blobs/") {
+        return Err(StoreError::InvalidData(format!(
+            "invalid external blob path: {rel_path}"
+        )));
+    }
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts.len() != 4 || parts[0] != "blobs" || parts[1] == TMP_DIR_NAME {
+        return Err(StoreError::InvalidData(format!(
+            "invalid external blob path layout: {rel_path}"
+        )));
+    }
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return Err(StoreError::InvalidData(format!(
+            "path traversal blocked for blob path: {rel_path}"
+        )));
+    }
+    Ok(())
 }
 
 fn external_rel_path(hash: ContentHash, codec: StoredCodec) -> String {
@@ -394,5 +427,19 @@ mod tests {
         let (raw, raw_codec) = encode_if_smaller(tiny);
         assert_eq!(raw_codec, StoredCodec::Raw);
         assert_eq!(raw, tiny);
+    }
+
+    #[test]
+    fn rejects_traversal_and_malformed_blob_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(dir.path()).unwrap();
+        assert!(store.read_bytes("../../Windows/System32/config/SAM").is_err());
+        assert!(store.read_bytes("blobs/../../secret.txt").is_err());
+        assert!(store.read_bytes("blobs\\ab\\cd\\hash").is_err());
+        assert!(store.read_bytes("C:/Windows/win.ini").is_err());
+        assert!(store.read_bytes("blobs/.tmp/1-bin-0.tmp").is_err());
+        assert!(store.remove("blobs/../../secret.txt").is_err());
+        assert!(!store.exists("blobs/../../secret.txt"));
+        assert!(validate_blob_rel_path("blobs/ab/cd/0123abcd").is_ok());
     }
 }
