@@ -12,20 +12,23 @@ use crate::d2d::{
 };
 use crate::diff::DiffKind;
 use crate::state::{
-    COMPARE_HEADER_HEIGHT, COMPARE_LINE_HEIGHT, CompareState, FilterChip, POPUP_FOOTER_HEIGHT, POPUP_GROUP_BAR_HEIGHT, POPUP_HEADER_HEIGHT,
-    POPUP_SLOT_GUTTER, POPUP_TEXT_ROW_DOUBLE, PROPERTIES_FOOTER_HEIGHT, PROPERTIES_HEADER_HEIGHT,
-    PopupHit, PopupState, PreviewContent, PropertiesHit, PropertiesState, RectF,
-    SETTINGS_FOOTER_HEIGHT, SETTINGS_HEADER_HEIGHT, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT,
-    STORAGE_FOOTER_HEIGHT, STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, SettingsHit, SettingsState,
-    StorageChip, StorageHit, StorageState, popup_chip_rects, popup_list_rect_for,
-    popup_paste_button_rect, popup_preview_rect, popup_preview_toggle_rect,
+    COMPARE_HEADER_HEIGHT, COMPARE_LINE_HEIGHT, CompareState, FilterChip, HotkeySlot,
+    POPUP_FOOTER_HEIGHT, POPUP_GROUP_BAR_HEIGHT, POPUP_HEADER_HEIGHT, POPUP_SLOT_GUTTER,
+    POPUP_TEXT_ROW_DOUBLE, PROPERTIES_FOOTER_HEIGHT, PROPERTIES_HEADER_HEIGHT, PopupHit,
+    PopupState, PreviewContent, PropertiesHit, PropertiesState, RectF, SETTINGS_FOOTER_HEIGHT,
+    SETTINGS_HEADER_HEIGHT, SETTINGS_TAB_HEIGHT, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT,
+    STORAGE_FOOTER_HEIGHT, STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, SettingsField, SettingsHit,
+    SettingsState, SettingsTab, StorageChip, StorageHit, StorageState, popup_chip_rects,
+    popup_list_rect_for, popup_paste_button_rect, popup_preview_rect, popup_preview_toggle_rect,
     popup_search_clear_rect, popup_search_rect, popup_storage_link_rect, properties_cancel_rect,
     properties_group_rect, properties_pin_rect, properties_save_paste_rect, properties_save_rect,
-    properties_text_rect, quick_slot_label, settings_cancel_rect, settings_excluded_rect,
-    settings_hotkey_rect, settings_max_bytes_rect, settings_max_clips_rect,
-    settings_placement_rects, settings_save_rect, settings_theme_rects, settings_toggle_rect,
-    storage_age_rect, storage_chip_rects, storage_delete_button_rect, storage_search_clear_rect,
-    storage_search_rect, storage_select_visible_rect, storage_sort_rect, storage_undo_button_rect,
+    properties_text_rect, quick_slot_label, settings_buffer_slots, settings_cancel_rect,
+    settings_excluded_rect, settings_included_rect, settings_last_ten_check_rect,
+    settings_max_age_rect, settings_max_bytes_rect, settings_max_clips_rect,
+    settings_placement_rects, settings_save_rect, settings_shortcut_slots, settings_tab_rects,
+    settings_theme_rects, settings_toggle_rect, storage_age_rect, storage_chip_rects,
+    storage_delete_button_rect, storage_search_clear_rect, storage_search_rect,
+    storage_select_visible_rect, storage_sort_rect, storage_undo_button_rect,
 };
 use crate::theme::{ThemeMode, ThemePalette, radii, spacing};
 
@@ -1464,270 +1467,51 @@ fn render_settings_inner(
         palette.text_muted,
     );
 
-    draw_text(
+    let tab_bottom = SETTINGS_HEADER_HEIGHT + SETTINGS_TAB_HEIGHT;
+    fill_rect(
         target,
-        res,
-        "Global hotkey",
-        RectF::new(spacing::LG, 64.0, 166.0, 94.0),
-        TextStyle::BodyStrong,
-        TextAlign::Leading,
-        palette.text_primary,
+        RectF::new(0.0, SETTINGS_HEADER_HEIGHT, width, tab_bottom),
+        palette.bg_canvas,
     );
-    let hk_rect = settings_hotkey_rect(width);
-    let hk_hovered = state.hovered == Some(SettingsHit::HotkeyButton);
-    fill_round(
-        target,
-        hk_rect,
-        radii::BUTTON,
-        if state.recording_hotkey {
-            palette.accent_tint
-        } else if hk_hovered {
-            palette.bg_hover
-        } else if palette.is_dark {
-            palette.bg_sunken
-        } else {
-            palette.bg_elevated
-        },
-    );
-    stroke_round(
-        target,
-        hk_rect,
-        radii::BUTTON,
-        if state.recording_hotkey { 1.5 } else { 1.0 },
-        if state.recording_hotkey {
-            palette.accent_ring
-        } else if hk_hovered {
-            palette.text_secondary
-        } else {
-            palette.border_strong
-        },
-    );
-    draw_text(
-        target,
-        res,
-        state.hotkey_label.as_str(),
-        RectF::new(hk_rect.left + 10.0, hk_rect.top, hk_rect.right - 10.0, hk_rect.bottom),
-        TextStyle::Body,
-        TextAlign::Center,
-        if state.recording_hotkey {
-            palette.accent_tint_text
-        } else {
-            palette.text_primary
-        },
-    );
-    if let Some(err) = &state.hotkey_error {
-        draw_text(
-            target,
-            res,
-            err,
-            RectF::new(172.0, 96.0, width - spacing::LG, 114.0),
-            TextStyle::Meta,
-            TextAlign::Leading,
-            palette.danger,
-        );
-    }
-
-    draw_text(
-        target,
-        res,
-        "Theme",
-        RectF::new(spacing::LG, 120.0, 166.0, 146.0),
-        TextStyle::BodyStrong,
-        TextAlign::Leading,
-        palette.text_primary,
-    );
-    for (mode, rect) in settings_theme_rects() {
-        let label = match mode {
-            ThemeMode::System => "System",
-            ThemeMode::Dark => "Dark",
-            ThemeMode::Light => "Light",
-        };
+    draw_line(target, 0.0, tab_bottom, width, tab_bottom, palette.border_subtle);
+    for (tab, rect) in settings_tab_rects(width) {
         draw_chip_hovered(
             target,
             res,
             rect,
-            label,
-            state.theme == mode,
-            state.hovered == Some(SettingsHit::Theme(mode)),
+            tab.label(),
+            state.active_tab == tab,
+            state.hovered == Some(SettingsHit::Tab(tab)),
             palette,
         );
     }
 
-    draw_text(
-        target,
-        res,
-        "Popup placement",
-        RectF::new(spacing::LG, 158.0, 166.0, 184.0),
-        TextStyle::BodyStrong,
-        TextAlign::Leading,
-        palette.text_primary,
-    );
-    for (choice, rect) in settings_placement_rects() {
-        draw_chip_hovered(
-            target,
-            res,
-            rect,
-            choice.label(),
-            state.placement == choice,
-            state.hovered == Some(SettingsHit::Placement(choice)),
-            palette,
-        );
-    }
-
-    let toggles = [
-        (state.autostart, "Start Diptych with Windows", SettingsHit::ToggleAutostart),
-        (
-            state.hide_on_hotkey_if_visible,
-            "Hide popup on hotkey if already open",
-            SettingsHit::ToggleHideOnHotkey,
-        ),
-        (
-            state.paste_after_select,
-            "Paste immediately after selection",
-            SettingsHit::TogglePasteAfterSelect,
-        ),
-        (
-            state.update_order_on_paste,
-            "Move pasted clip to top of list",
-            SettingsHit::ToggleUpdateOrderOnPaste,
-        ),
-    ];
-    for (i, (checked, label, hit)) in toggles.into_iter().enumerate() {
-        let row = settings_toggle_rect(i, width);
-        if state.hovered == Some(hit) {
-            fill_round(target, row, radii::ROW, palette.bg_hover);
-        }
-        let box_rect = RectF::new(row.left, row.top + 3.0, row.left + 18.0, row.top + 21.0);
-        if checked {
-            fill_round(target, box_rect, 4.0, palette.accent_solid);
+    match state.active_tab {
+        SettingsTab::General => render_settings_general(target, res, palette, state, width),
+        SettingsTab::Shortcuts => render_settings_shortcuts(target, res, palette, state, width),
+        SettingsTab::CopyBuffers => render_settings_copy_buffers(target, res, palette, state, width),
+        SettingsTab::Types => {
             draw_text(
                 target,
                 res,
-                "✓",
-                box_rect,
-                TextStyle::Meta,
-                TextAlign::Center,
-                palette.on_accent,
+                "Supported Types — coming in Stage 36 (configure custom_format_allowlist in config.toml meanwhile).",
+                RectF::new(spacing::LG, 120.0, width - spacing::LG, 180.0),
+                TextStyle::BodyWrap,
+                TextAlign::Leading,
+                palette.text_secondary,
             );
-        } else {
-            stroke_round(target, box_rect, 4.0, 1.5, palette.border_strong);
         }
-        draw_text(
-            target,
-            res,
-            label,
-            RectF::new(box_rect.right + 10.0, row.top, row.right, row.bottom),
-            TextStyle::Body,
-            TextAlign::Leading,
-            palette.text_primary,
-        );
-    }
-
-    let clips_rect = settings_max_clips_rect(width);
-    fill_round(
-        target,
-        clips_rect,
-        radii::BUTTON,
-        if state.hovered == Some(SettingsHit::CycleMaxClips) {
-            palette.bg_hover
-        } else {
-            palette.bg_elevated
-        },
-    );
-    stroke_round(target, clips_rect, radii::BUTTON, 1.0, palette.border_strong);
-    draw_text(
-        target,
-        res,
-        &state.max_clips_label(),
-        RectF::new(clips_rect.left + 8.0, clips_rect.top, clips_rect.right - 8.0, clips_rect.bottom),
-        TextStyle::Meta,
-        TextAlign::Center,
-        palette.text_primary,
-    );
-
-    let bytes_rect = settings_max_bytes_rect(width);
-    fill_round(
-        target,
-        bytes_rect,
-        radii::BUTTON,
-        if state.hovered == Some(SettingsHit::CycleMaxBytes) {
-            palette.bg_hover
-        } else {
-            palette.bg_elevated
-        },
-    );
-    stroke_round(target, bytes_rect, radii::BUTTON, 1.0, palette.border_strong);
-    draw_text(
-        target,
-        res,
-        &state.max_bytes_label(),
-        RectF::new(bytes_rect.left + 8.0, bytes_rect.top, bytes_rect.right - 8.0, bytes_rect.bottom),
-        TextStyle::Meta,
-        TextAlign::Center,
-        palette.text_primary,
-    );
-
-    draw_text(
-        target,
-        res,
-        "Excluded apps (semicolon-separated, e.g. KeePass.exe; 1Password.exe)",
-        RectF::new(spacing::LG, 372.0, width - spacing::LG, 392.0),
-        TextStyle::Meta,
-        TextAlign::Leading,
-        palette.text_secondary,
-    );
-    let excl_rect = settings_excluded_rect(width);
-    fill_round(
-        target,
-        excl_rect,
-        radii::BUTTON,
-        if palette.is_dark {
-            palette.bg_sunken
-        } else {
-            palette.bg_surface
-        },
-    );
-    stroke_round(
-        target,
-        excl_rect,
-        radii::BUTTON,
-        if state.editing_excluded { 1.5 } else { 1.0 },
-        if state.editing_excluded {
-            palette.accent_ring
-        } else {
-            palette.border_strong
-        },
-    );
-    let (excl_text, excl_color) = if state.excluded_apps.is_empty() {
-        (
-            if state.editing_excluded {
-                "Type exe name..."
-            } else {
-                "None (click to edit)"
-            },
-            palette.text_muted,
-        )
-    } else {
-        (state.excluded_apps.as_str(), palette.text_primary)
-    };
-    draw_text(
-        target,
-        res,
-        excl_text,
-        RectF::new(excl_rect.left + 10.0, excl_rect.top, excl_rect.right - 10.0, excl_rect.bottom),
-        TextStyle::Body,
-        TextAlign::Leading,
-        excl_color,
-    );
-    if state.editing_excluded && state.caret_visible {
-        let excl_w = measure_text_width(res, &state.excluded_apps, TextStyle::Body);
-        let caret_x =
-            (excl_rect.left + 10.0 + excl_w).clamp(excl_rect.left + 10.0, excl_rect.right - 11.5);
-        fill_rect(
-            target,
-            RectF::new(caret_x, excl_rect.top + 7.0, caret_x + 1.5, excl_rect.bottom - 7.0),
-            palette.accent_ring,
-        );
+        SettingsTab::StatsAbout => {
+            draw_text(
+                target,
+                res,
+                "Stats & About — coming in Stage 36 (run `diptych --stats` for database totals).",
+                RectF::new(spacing::LG, 120.0, width - spacing::LG, 180.0),
+                TextStyle::BodyWrap,
+                TextAlign::Leading,
+                palette.text_secondary,
+            );
+        }
     }
 
     let footer_top = height - SETTINGS_FOOTER_HEIGHT;
@@ -1792,6 +1576,560 @@ fn render_settings_inner(
 
     unsafe {
         let _ = target.EndDraw(None, None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_settings_checkbox(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    row: RectF,
+    checked: bool,
+    hovered: bool,
+    label: &str,
+    small: bool,
+) {
+    if hovered {
+        fill_round(target, row, radii::ROW, palette.bg_hover);
+    }
+    let sz = if small { 16.0 } else { 18.0 };
+    let top = row.top + (row.height() - sz) * 0.5;
+    let box_rect = RectF::new(row.left + 2.0, top, row.left + 2.0 + sz, top + sz);
+    if checked {
+        fill_round(target, box_rect, 4.0, palette.accent_solid);
+        draw_text(
+            target,
+            res,
+            "✓",
+            box_rect,
+            TextStyle::Meta,
+            TextAlign::Center,
+            palette.on_accent,
+        );
+    } else {
+        stroke_round(target, box_rect, 4.0, 1.5, palette.border_strong);
+    }
+    draw_text(
+        target,
+        res,
+        label,
+        RectF::new(box_rect.right + 8.0, row.top, row.right, row.bottom),
+        if small { TextStyle::Meta } else { TextStyle::Body },
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_settings_text_input(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    rect: RectF,
+    value: &str,
+    placeholder_idle: &str,
+    placeholder_active: &str,
+    active: bool,
+    caret_visible: bool,
+) {
+    fill_round(
+        target,
+        rect,
+        radii::BUTTON,
+        if palette.is_dark {
+            palette.bg_sunken
+        } else {
+            palette.bg_surface
+        },
+    );
+    stroke_round(
+        target,
+        rect,
+        radii::BUTTON,
+        if active { 1.5 } else { 1.0 },
+        if active {
+            palette.accent_ring
+        } else {
+            palette.border_strong
+        },
+    );
+    let (text, color) = if value.is_empty() {
+        (
+            if active { placeholder_active } else { placeholder_idle },
+            palette.text_muted,
+        )
+    } else {
+        (value, palette.text_primary)
+    };
+    draw_text(
+        target,
+        res,
+        text,
+        RectF::new(rect.left + 10.0, rect.top, rect.right - 10.0, rect.bottom),
+        TextStyle::Body,
+        TextAlign::Leading,
+        color,
+    );
+    if active && caret_visible {
+        let w = measure_text_width(res, value, TextStyle::Body);
+        let cx = (rect.left + 10.0 + w).clamp(rect.left + 10.0, rect.right - 11.5);
+        fill_rect(
+            target,
+            RectF::new(cx, rect.top + 7.0, cx + 1.5, rect.bottom - 7.0),
+            palette.accent_ring,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hotkey_slot_control(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &SettingsState,
+    slot: HotkeySlot,
+    box_rect: RectF,
+    win_rect: RectF,
+) {
+    let recording = state.recording_slot == Some(slot);
+    let hovered = state.hovered == Some(SettingsHit::HotkeySlot(slot));
+    fill_round(
+        target,
+        box_rect,
+        radii::BUTTON,
+        if recording {
+            palette.accent_tint
+        } else if hovered {
+            palette.bg_hover
+        } else if palette.is_dark {
+            palette.bg_sunken
+        } else {
+            palette.bg_elevated
+        },
+    );
+    stroke_round(
+        target,
+        box_rect,
+        radii::BUTTON,
+        if recording { 1.5 } else { 1.0 },
+        if recording {
+            palette.accent_ring
+        } else if hovered {
+            palette.text_secondary
+        } else {
+            palette.border_strong
+        },
+    );
+    let raw = state.slot_value(slot);
+    let (label, color) = if recording {
+        (state.recording_live_label.as_str(), palette.accent_tint_text)
+    } else if raw.is_empty() {
+        ("None", palette.text_muted)
+    } else {
+        (raw, palette.text_primary)
+    };
+    draw_text(
+        target,
+        res,
+        label,
+        RectF::new(box_rect.left + 6.0, box_rect.top, box_rect.right - 6.0, box_rect.bottom),
+        TextStyle::Meta,
+        TextAlign::Center,
+        color,
+    );
+    draw_settings_checkbox(
+        target,
+        res,
+        palette,
+        win_rect,
+        state.slot_has_win(slot),
+        state.hovered == Some(SettingsHit::HotkeyWin(slot)),
+        "Win",
+        true,
+    );
+}
+
+fn render_settings_general(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &SettingsState,
+    width: f32,
+) {
+    draw_text(
+        target,
+        res,
+        "Theme",
+        RectF::new(spacing::LG, 98.0, 166.0, 124.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    for (mode, rect) in settings_theme_rects() {
+        let label = match mode {
+            ThemeMode::System => "System",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::Light => "Light",
+        };
+        draw_chip_hovered(
+            target,
+            res,
+            rect,
+            label,
+            state.theme == mode,
+            state.hovered == Some(SettingsHit::Theme(mode)),
+            palette,
+        );
+    }
+
+    draw_text(
+        target,
+        res,
+        "Popup placement",
+        RectF::new(spacing::LG, 136.0, 166.0, 162.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    for (choice, rect) in settings_placement_rects() {
+        draw_chip_hovered(
+            target,
+            res,
+            rect,
+            choice.label(),
+            state.placement == choice,
+            state.hovered == Some(SettingsHit::Placement(choice)),
+            palette,
+        );
+    }
+
+    let toggles = [
+        (state.autostart, "Start Diptych with Windows", SettingsHit::ToggleAutostart),
+        (
+            state.hide_on_hotkey_if_visible,
+            "Hide popup on hotkey if already open",
+            SettingsHit::ToggleHideOnHotkey,
+        ),
+        (
+            state.paste_after_select,
+            "Paste immediately after selection",
+            SettingsHit::TogglePasteAfterSelect,
+        ),
+        (
+            state.update_order_on_paste,
+            "Move pasted clip to top of list",
+            SettingsHit::ToggleUpdateOrderOnPaste,
+        ),
+    ];
+    for (i, (checked, label, hit)) in toggles.into_iter().enumerate() {
+        draw_settings_checkbox(
+            target,
+            res,
+            palette,
+            settings_toggle_rect(i, width),
+            checked,
+            state.hovered == Some(hit),
+            label,
+            false,
+        );
+    }
+
+    let presets = [
+        (
+            settings_max_clips_rect(width),
+            state.max_clips_label(),
+            SettingsHit::CycleMaxClips,
+        ),
+        (
+            settings_max_bytes_rect(width),
+            state.max_bytes_label(),
+            SettingsHit::CycleMaxBytes,
+        ),
+        (
+            settings_max_age_rect(width),
+            state.max_age_label(),
+            SettingsHit::CycleMaxAge,
+        ),
+    ];
+    for (rect, label, hit) in presets {
+        fill_round(
+            target,
+            rect,
+            radii::BUTTON,
+            if state.hovered == Some(hit) {
+                palette.bg_hover
+            } else {
+                palette.bg_elevated
+            },
+        );
+        stroke_round(target, rect, radii::BUTTON, 1.0, palette.border_strong);
+        draw_text(
+            target,
+            res,
+            &label,
+            RectF::new(rect.left + 6.0, rect.top, rect.right - 6.0, rect.bottom),
+            TextStyle::Meta,
+            TextAlign::Center,
+            palette.text_primary,
+        );
+    }
+
+    draw_text(
+        target,
+        res,
+        "Accepted apps — Include (* = all apps, semicolon-separated)",
+        RectF::new(spacing::LG, 338.0, width - spacing::LG, 356.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_secondary,
+    );
+    draw_settings_text_input(
+        target,
+        res,
+        palette,
+        settings_included_rect(width),
+        &state.included_apps,
+        "* (all apps — click to restrict)",
+        "Type exe name or *...",
+        state.active_field == Some(SettingsField::IncludedApps),
+        state.caret_visible,
+    );
+
+    draw_text(
+        target,
+        res,
+        "Excluded apps (semicolon-separated, e.g. KeePass.exe; 1Password.exe)",
+        RectF::new(spacing::LG, 400.0, width - spacing::LG, 418.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_secondary,
+    );
+    draw_settings_text_input(
+        target,
+        res,
+        palette,
+        settings_excluded_rect(width),
+        &state.excluded_apps,
+        "None (click to edit)",
+        "Type exe name...",
+        state.active_field == Some(SettingsField::ExcludedApps),
+        state.caret_visible,
+    );
+
+    draw_text(
+        target,
+        res,
+        "Open the Shortcuts tab for global hotkeys and Last 10 clip positions (Ctrl+F1..F10).",
+        RectF::new(spacing::LG, 464.0, width - spacing::LG, 494.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_muted,
+    );
+}
+
+fn render_settings_shortcuts(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &SettingsState,
+    width: f32,
+) {
+    let mid = width * 0.5;
+    let labels = [
+        ("Open Diptych", spacing::LG, 98.0),
+        ("Open (Alt 2)", spacing::LG, 130.0),
+        ("Open (Alt 3)", spacing::LG, 162.0),
+        ("Text Only Paste", mid + 8.0, 98.0),
+        ("Save Clipboard", mid + 8.0, 130.0),
+        ("Copy & Save", mid + 8.0, 162.0),
+    ];
+    for (text, x, y) in labels {
+        draw_text(
+            target,
+            res,
+            text,
+            RectF::new(x, y, x + 100.0, y + 26.0),
+            TextStyle::Meta,
+            TextAlign::Leading,
+            palette.text_primary,
+        );
+    }
+
+    draw_line(target, spacing::LG, 198.0, width - spacing::LG, 198.0, palette.border_subtle);
+    draw_text(
+        target,
+        res,
+        "Global Hotkeys — Last 10 Items Copied",
+        RectF::new(spacing::LG, 204.0, mid + 40.0, 224.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    draw_text(
+        target,
+        res,
+        "Click box to record · Del clears",
+        RectF::new(mid + 40.0, 204.0, width - spacing::LG, 224.0),
+        TextStyle::Meta,
+        TextAlign::Trailing,
+        palette.text_muted,
+    );
+
+    let checks = [
+        (
+            state.last_ten_send_paste,
+            "Send Paste (uncheck = copy only)",
+            SettingsHit::ToggleLastTenSendPaste,
+        ),
+        (
+            state.last_ten_update_order,
+            "Move pasted clip to top",
+            SettingsHit::ToggleLastTenUpdateOrder,
+        ),
+        (
+            state.last_ten_use_active_group,
+            "Use currently selected group for Last 10 clips",
+            SettingsHit::ToggleLastTenUseGroup,
+        ),
+    ];
+    for (i, (checked, label, hit)) in checks.into_iter().enumerate() {
+        draw_settings_checkbox(
+            target,
+            res,
+            palette,
+            settings_last_ten_check_rect(i, width),
+            checked,
+            state.hovered == Some(hit),
+            label,
+            true,
+        );
+    }
+
+    for pos in 0..10 {
+        let (x, row) = if pos < 5 {
+            (spacing::LG, pos)
+        } else {
+            (mid + 8.0, pos - 5)
+        };
+        let top = 286.0 + row as f32 * 32.0;
+        draw_text(
+            target,
+            res,
+            &format!("Pos {}", pos + 1),
+            RectF::new(x, top, x + 50.0, top + 26.0),
+            TextStyle::Meta,
+            TextAlign::Leading,
+            palette.text_secondary,
+        );
+    }
+
+    for (slot, box_rect, win_rect) in settings_shortcut_slots(width) {
+        draw_hotkey_slot_control(target, res, palette, state, slot, box_rect, win_rect);
+    }
+
+    if let Some(err) = &state.hotkey_error {
+        draw_text(
+            target,
+            res,
+            err,
+            RectF::new(spacing::LG, 456.0, width - spacing::LG, 502.0),
+            TextStyle::Meta,
+            TextAlign::Leading,
+            palette.danger,
+        );
+    } else {
+        draw_text(
+            target,
+            res,
+            "Check Win to include the Windows key without opening Start. Per-app paste: [per_app_paste] in config.toml.",
+            RectF::new(spacing::LG, 456.0, width - spacing::LG, 502.0),
+            TextStyle::Meta,
+            TextAlign::Leading,
+            palette.text_muted,
+        );
+    }
+}
+
+fn render_settings_copy_buffers(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &SettingsState,
+    width: f32,
+) {
+    let inner_left = spacing::LG + 12.0;
+    let inner_w = (width - spacing::LG * 2.0 - 24.0).max(360.0);
+    let col_gap = 12.0;
+    let col_w = ((inner_w - col_gap * 2.0) / 3.0).floor();
+
+    for (buf, &filled) in state.buffer_filled.iter().enumerate() {
+        let card_top = 100.0 + buf as f32 * 116.0;
+        let card = RectF::new(spacing::LG, card_top, width - spacing::LG, card_top + 104.0);
+        fill_round(target, card, radii::WELL, palette.bg_elevated);
+        stroke_round(target, card, radii::WELL, 1.0, palette.border_subtle);
+
+        draw_text(
+            target,
+            res,
+            &format!("Copy Buffer {}", buf + 1),
+            RectF::new(inner_left, card_top + 8.0, inner_left + 160.0, card_top + 28.0),
+            TextStyle::BodyStrong,
+            TextAlign::Leading,
+            palette.text_primary,
+        );
+        let status = if filled { "Has saved clip" } else { "Empty" };
+        draw_text(
+            target,
+            res,
+            status,
+            RectF::new(width - spacing::LG - 140.0, card_top + 8.0, width - spacing::LG - 12.0, card_top + 28.0),
+            TextStyle::Meta,
+            TextAlign::Trailing,
+            if filled {
+                palette.accent_text
+            } else {
+                palette.text_muted
+            },
+        );
+        for (c, lbl) in ["Copy", "Paste", "Cut"].into_iter().enumerate() {
+            let x0 = inner_left + c as f32 * (col_w + col_gap);
+            draw_text(
+                target,
+                res,
+                lbl,
+                RectF::new(x0, card_top + 34.0, x0 + col_w, card_top + 52.0),
+                TextStyle::Meta,
+                TextAlign::Leading,
+                palette.text_secondary,
+            );
+        }
+    }
+
+    for (slot, box_rect, win_rect) in settings_buffer_slots(width) {
+        draw_hotkey_slot_control(target, res, palette, state, slot, box_rect, win_rect);
+    }
+
+    if let Some(err) = &state.hotkey_error {
+        draw_text(
+            target,
+            res,
+            err,
+            RectF::new(spacing::LG, 456.0, width - spacing::LG, 502.0),
+            TextStyle::Meta,
+            TextAlign::Leading,
+            palette.danger,
+        );
+    } else {
+        draw_text(
+            target,
+            res,
+            "Click any slot to record a global shortcut (Del clears). Buffers are also in each clip's right-click menu.",
+            RectF::new(spacing::LG, 456.0, width - spacing::LG, 502.0),
+            TextStyle::Meta,
+            TextAlign::Leading,
+            palette.text_muted,
+        );
     }
 }
 

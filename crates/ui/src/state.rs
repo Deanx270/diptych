@@ -1515,9 +1515,10 @@ pub fn storage_undo_button_rect(width: f32, height: f32) -> RectF {
     )
 }
 
-pub const SETTINGS_WIDTH: f32 = 500.0;
-pub const SETTINGS_HEIGHT: f32 = 486.0;
+pub const SETTINGS_WIDTH: f32 = 640.0;
+pub const SETTINGS_HEIGHT: f32 = 560.0;
 pub const SETTINGS_HEADER_HEIGHT: f32 = 48.0;
+pub const SETTINGS_TAB_HEIGHT: f32 = 38.0;
 pub const SETTINGS_FOOTER_HEIGHT: f32 = 48.0;
 
 pub const MAX_CLIP_PRESETS: [Option<usize>; 5] = [
@@ -1534,6 +1535,57 @@ pub const MAX_BYTES_PRESETS: [Option<u64>; 5] = [
     Some(5 * 1024 * 1024 * 1024),
     None,
 ];
+pub const MAX_AGE_PRESETS: [Option<u64>; 5] = [None, Some(7), Some(30), Some(90), Some(365)];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Shortcuts,
+    CopyBuffers,
+    Types,
+    StatsAbout,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Shortcuts,
+        Self::CopyBuffers,
+        Self::Types,
+        Self::StatsAbout,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Shortcuts => "Shortcuts",
+            Self::CopyBuffers => "Copy Buffers",
+            Self::Types => "Supported Types",
+            Self::StatsAbout => "Stats & About",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeySlot {
+    PrimaryActivate,
+    ExtraActivate(usize),
+    TextOnlyPaste,
+    SaveClipboard,
+    CopyAndSave,
+    LastTen(usize),
+    BufferCopy(usize),
+    BufferPaste(usize),
+    BufferCut(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsField {
+    IncludedApps,
+    ExcludedApps,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlacementChoice {
@@ -1560,15 +1612,22 @@ impl PlacementChoice {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsHit {
-    HotkeyButton,
+    Tab(SettingsTab),
+    HotkeySlot(HotkeySlot),
+    HotkeyWin(HotkeySlot),
     Theme(crate::theme::ThemeMode),
     Placement(PlacementChoice),
     ToggleAutostart,
     ToggleHideOnHotkey,
     TogglePasteAfterSelect,
     ToggleUpdateOrderOnPaste,
+    ToggleLastTenSendPaste,
+    ToggleLastTenUpdateOrder,
+    ToggleLastTenUseGroup,
     CycleMaxClips,
     CycleMaxBytes,
+    CycleMaxAge,
+    IncludedAppsInput,
     ExcludedAppsInput,
     Cancel,
     Save,
@@ -1576,8 +1635,21 @@ pub enum SettingsHit {
 
 #[derive(Debug, Clone, Default)]
 pub struct SettingsState {
+    pub active_tab: SettingsTab,
     pub hotkey_label: String,
-    pub recording_hotkey: bool,
+    pub extra_activate_hotkeys: [String; 2],
+    pub text_only_paste_hotkey: String,
+    pub save_clipboard_hotkey: String,
+    pub copy_and_save_hotkey: String,
+    pub last_ten_hotkeys: [String; 10],
+    pub last_ten_send_paste: bool,
+    pub last_ten_update_order: bool,
+    pub last_ten_use_active_group: bool,
+    pub buffer_hotkeys: [[String; 3]; 3],
+    pub buffer_filled: [bool; 3],
+    pub recording_slot: Option<HotkeySlot>,
+    pub recording_live_label: String,
+    pub recording_win: bool,
     pub hotkey_error: Option<String>,
     pub theme: crate::theme::ThemeMode,
     pub placement: PlacementChoice,
@@ -1587,14 +1659,91 @@ pub struct SettingsState {
     pub update_order_on_paste: bool,
     pub max_clips: Option<usize>,
     pub max_total_bytes: Option<u64>,
+    pub max_age_days: Option<u64>,
+    pub included_apps: String,
     pub excluded_apps: String,
-    pub editing_excluded: bool,
+    pub active_field: Option<SettingsField>,
     pub caret_visible: bool,
     pub hovered: Option<SettingsHit>,
     pub config_path: String,
 }
 
 impl SettingsState {
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        self.recording_slot.is_some()
+    }
+
+    #[must_use]
+    pub fn slot_value(&self, slot: HotkeySlot) -> &str {
+        match slot {
+            HotkeySlot::PrimaryActivate => &self.hotkey_label,
+            HotkeySlot::ExtraActivate(i) => {
+                self.extra_activate_hotkeys.get(i).map_or("", String::as_str)
+            }
+            HotkeySlot::TextOnlyPaste => &self.text_only_paste_hotkey,
+            HotkeySlot::SaveClipboard => &self.save_clipboard_hotkey,
+            HotkeySlot::CopyAndSave => &self.copy_and_save_hotkey,
+            HotkeySlot::LastTen(i) => self.last_ten_hotkeys.get(i).map_or("", String::as_str),
+            HotkeySlot::BufferCopy(b) => self
+                .buffer_hotkeys
+                .get(b)
+                .map_or("", |arr| arr[0].as_str()),
+            HotkeySlot::BufferPaste(b) => self
+                .buffer_hotkeys
+                .get(b)
+                .map_or("", |arr| arr[1].as_str()),
+            HotkeySlot::BufferCut(b) => self
+                .buffer_hotkeys
+                .get(b)
+                .map_or("", |arr| arr[2].as_str()),
+        }
+    }
+
+    pub fn set_slot_value(&mut self, slot: HotkeySlot, value: String) {
+        match slot {
+            HotkeySlot::PrimaryActivate => self.hotkey_label = value,
+            HotkeySlot::ExtraActivate(i) => {
+                if let Some(s) = self.extra_activate_hotkeys.get_mut(i) {
+                    *s = value;
+                }
+            }
+            HotkeySlot::TextOnlyPaste => self.text_only_paste_hotkey = value,
+            HotkeySlot::SaveClipboard => self.save_clipboard_hotkey = value,
+            HotkeySlot::CopyAndSave => self.copy_and_save_hotkey = value,
+            HotkeySlot::LastTen(i) => {
+                if let Some(s) = self.last_ten_hotkeys.get_mut(i) {
+                    *s = value;
+                }
+            }
+            HotkeySlot::BufferCopy(b) => {
+                if let Some(arr) = self.buffer_hotkeys.get_mut(b) {
+                    arr[0] = value;
+                }
+            }
+            HotkeySlot::BufferPaste(b) => {
+                if let Some(arr) = self.buffer_hotkeys.get_mut(b) {
+                    arr[1] = value;
+                }
+            }
+            HotkeySlot::BufferCut(b) => {
+                if let Some(arr) = self.buffer_hotkeys.get_mut(b) {
+                    arr[2] = value;
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn slot_has_win(&self, slot: HotkeySlot) -> bool {
+        if self.recording_slot == Some(slot) {
+            return self.recording_win;
+        }
+        self.slot_value(slot)
+            .split('+')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("win"))
+    }
+
     pub fn cycle_max_clips(&mut self) {
         let next = MAX_CLIP_PRESETS
             .iter()
@@ -1609,6 +1758,14 @@ impl SettingsState {
             .position(|&p| p == self.max_total_bytes)
             .map_or(0, |i| (i + 1) % MAX_BYTES_PRESETS.len());
         self.max_total_bytes = MAX_BYTES_PRESETS[next];
+    }
+
+    pub fn cycle_max_age(&mut self) {
+        let next = MAX_AGE_PRESETS
+            .iter()
+            .position(|&p| p == self.max_age_days)
+            .map_or(0, |i| (i + 1) % MAX_AGE_PRESETS.len());
+        self.max_age_days = MAX_AGE_PRESETS[next];
     }
 
     #[must_use]
@@ -1628,45 +1785,97 @@ impl SettingsState {
     }
 
     #[must_use]
+    pub fn max_age_label(&self) -> String {
+        match self.max_age_days {
+            Some(d) => format!("Expire: {d} days"),
+            None => "Expire: Never".to_string(),
+        }
+    }
+
+    #[must_use]
     pub fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Option<SettingsHit> {
-        if settings_hotkey_rect(width).contains(x, y) {
-            return Some(SettingsHit::HotkeyButton);
-        }
-        for (mode, rect) in settings_theme_rects() {
+        for (tab, rect) in settings_tab_rects(width) {
             if rect.contains(x, y) {
-                return Some(SettingsHit::Theme(mode));
+                return Some(SettingsHit::Tab(tab));
             }
-        }
-        for (choice, rect) in settings_placement_rects() {
-            if rect.contains(x, y) {
-                return Some(SettingsHit::Placement(choice));
-            }
-        }
-        let toggles = [
-            (settings_toggle_rect(0, width), SettingsHit::ToggleAutostart),
-            (settings_toggle_rect(1, width), SettingsHit::ToggleHideOnHotkey),
-            (settings_toggle_rect(2, width), SettingsHit::TogglePasteAfterSelect),
-            (settings_toggle_rect(3, width), SettingsHit::ToggleUpdateOrderOnPaste),
-        ];
-        for (rect, hit) in toggles {
-            if rect.contains(x, y) {
-                return Some(hit);
-            }
-        }
-        if settings_max_clips_rect(width).contains(x, y) {
-            return Some(SettingsHit::CycleMaxClips);
-        }
-        if settings_max_bytes_rect(width).contains(x, y) {
-            return Some(SettingsHit::CycleMaxBytes);
-        }
-        if settings_excluded_rect(width).contains(x, y) {
-            return Some(SettingsHit::ExcludedAppsInput);
         }
         if settings_cancel_rect(width, height).contains(x, y) {
             return Some(SettingsHit::Cancel);
         }
         if settings_save_rect(width, height).contains(x, y) {
             return Some(SettingsHit::Save);
+        }
+
+        match self.active_tab {
+            SettingsTab::General => {
+                for (mode, rect) in settings_theme_rects() {
+                    if rect.contains(x, y) {
+                        return Some(SettingsHit::Theme(mode));
+                    }
+                }
+                for (choice, rect) in settings_placement_rects() {
+                    if rect.contains(x, y) {
+                        return Some(SettingsHit::Placement(choice));
+                    }
+                }
+                let toggles = [
+                    (settings_toggle_rect(0, width), SettingsHit::ToggleAutostart),
+                    (settings_toggle_rect(1, width), SettingsHit::ToggleHideOnHotkey),
+                    (settings_toggle_rect(2, width), SettingsHit::TogglePasteAfterSelect),
+                    (settings_toggle_rect(3, width), SettingsHit::ToggleUpdateOrderOnPaste),
+                ];
+                for (rect, hit) in toggles {
+                    if rect.contains(x, y) {
+                        return Some(hit);
+                    }
+                }
+                if settings_max_clips_rect(width).contains(x, y) {
+                    return Some(SettingsHit::CycleMaxClips);
+                }
+                if settings_max_bytes_rect(width).contains(x, y) {
+                    return Some(SettingsHit::CycleMaxBytes);
+                }
+                if settings_max_age_rect(width).contains(x, y) {
+                    return Some(SettingsHit::CycleMaxAge);
+                }
+                if settings_included_rect(width).contains(x, y) {
+                    return Some(SettingsHit::IncludedAppsInput);
+                }
+                if settings_excluded_rect(width).contains(x, y) {
+                    return Some(SettingsHit::ExcludedAppsInput);
+                }
+            }
+            SettingsTab::Shortcuts => {
+                for (slot, box_rect, win_rect) in settings_shortcut_slots(width) {
+                    if box_rect.contains(x, y) {
+                        return Some(SettingsHit::HotkeySlot(slot));
+                    }
+                    if win_rect.contains(x, y) {
+                        return Some(SettingsHit::HotkeyWin(slot));
+                    }
+                }
+                let checks = [
+                    (settings_last_ten_check_rect(0, width), SettingsHit::ToggleLastTenSendPaste),
+                    (settings_last_ten_check_rect(1, width), SettingsHit::ToggleLastTenUpdateOrder),
+                    (settings_last_ten_check_rect(2, width), SettingsHit::ToggleLastTenUseGroup),
+                ];
+                for (rect, hit) in checks {
+                    if rect.contains(x, y) {
+                        return Some(hit);
+                    }
+                }
+            }
+            SettingsTab::CopyBuffers => {
+                for (slot, box_rect, win_rect) in settings_buffer_slots(width) {
+                    if box_rect.contains(x, y) {
+                        return Some(SettingsHit::HotkeySlot(slot));
+                    }
+                    if win_rect.contains(x, y) {
+                        return Some(SettingsHit::HotkeyWin(slot));
+                    }
+                }
+            }
+            SettingsTab::Types | SettingsTab::StatsAbout => {}
         }
         None
     }
@@ -1695,8 +1904,22 @@ pub fn is_popup_header_drag(width: f32, x: f32, y: f32) -> bool {
 }
 
 #[must_use]
-pub fn settings_hotkey_rect(width: f32) -> RectF {
-    RectF::new(172.0, 64.0, (width - spacing::LG).max(280.0), 94.0)
+pub fn settings_tab_rects(width: f32) -> [(SettingsTab, RectF); 5] {
+    let top = SETTINGS_HEADER_HEIGHT + 6.0;
+    let bottom = SETTINGS_HEADER_HEIGHT + SETTINGS_TAB_HEIGHT - 6.0;
+    let mut x = spacing::LG;
+    let avail = (width - spacing::LG * 2.0).max(400.0);
+    let widths = [74.0, 84.0, 104.0, 126.0, 112.0];
+    let total_w: f32 = widths.iter().sum::<f32>() + 4.0 * 6.0;
+    let scale = if total_w > avail { avail / total_w } else { 1.0 };
+    let mut i = 0usize;
+    SettingsTab::ALL.map(|tab| {
+        let w = (widths[i] * scale).floor();
+        let rect = RectF::new(x, top, x + w, bottom);
+        x += w + 6.0;
+        i += 1;
+        (tab, rect)
+    })
 }
 
 #[must_use]
@@ -1705,8 +1928,8 @@ pub fn settings_theme_rects() -> [(crate::theme::ThemeMode, RectF); 3] {
     let modes = [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light];
     let mut x = 172.0;
     modes.map(|m| {
-        let w = 74.0;
-        let rect = RectF::new(x, 120.0, x + w, 146.0);
+        let w = 78.0;
+        let rect = RectF::new(x, 98.0, x + w, 124.0);
         x += w + 8.0;
         (m, rect)
     })
@@ -1716,34 +1939,133 @@ pub fn settings_theme_rects() -> [(crate::theme::ThemeMode, RectF); 3] {
 pub fn settings_placement_rects() -> [(PlacementChoice, RectF); 4] {
     let mut x = 172.0;
     PlacementChoice::ALL.map(|p| {
-        let w = 72.0;
-        let rect = RectF::new(x, 158.0, x + w, 184.0);
-        x += w + 6.0;
+        let w = 76.0;
+        let rect = RectF::new(x, 136.0, x + w, 162.0);
+        x += w + 8.0;
         (p, rect)
     })
 }
 
 #[must_use]
 pub fn settings_toggle_rect(index: usize, width: f32) -> RectF {
-    let top = 202.0 + index as f32 * 30.0;
-    RectF::new(spacing::LG, top, (width - spacing::LG).max(200.0), top + 24.0)
+    let top = 176.0 + index as f32 * 28.0;
+    RectF::new(spacing::LG, top, (width - spacing::LG).max(240.0), top + 24.0)
 }
 
 #[must_use]
 pub fn settings_max_clips_rect(width: f32) -> RectF {
-    let mid = ((width - spacing::LG * 2.0 - 10.0) * 0.5).max(120.0);
-    RectF::new(spacing::LG, 334.0, spacing::LG + mid, 362.0)
+    let each = ((width - spacing::LG * 2.0 - 20.0) / 3.0).max(120.0);
+    RectF::new(spacing::LG, 296.0, spacing::LG + each, 326.0)
 }
 
 #[must_use]
 pub fn settings_max_bytes_rect(width: f32) -> RectF {
-    let left = settings_max_clips_rect(width).right + 10.0;
-    RectF::new(left, 334.0, (width - spacing::LG).max(left + 100.0), 362.0)
+    let first = settings_max_clips_rect(width);
+    let each = first.width();
+    RectF::new(first.right + 10.0, 296.0, first.right + 10.0 + each, 326.0)
+}
+
+#[must_use]
+pub fn settings_max_age_rect(width: f32) -> RectF {
+    let second = settings_max_bytes_rect(width);
+    RectF::new(second.right + 10.0, 296.0, (width - spacing::LG).max(second.right + 100.0), 326.0)
+}
+
+#[must_use]
+pub fn settings_included_rect(width: f32) -> RectF {
+    RectF::new(spacing::LG, 358.0, (width - spacing::LG).max(240.0), 388.0)
 }
 
 #[must_use]
 pub fn settings_excluded_rect(width: f32) -> RectF {
-    RectF::new(spacing::LG, 394.0, (width - spacing::LG).max(200.0), 424.0)
+    RectF::new(spacing::LG, 420.0, (width - spacing::LG).max(240.0), 450.0)
+}
+
+#[must_use]
+pub fn settings_last_ten_check_rect(index: usize, width: f32) -> RectF {
+    let mid = width * 0.5;
+    match index {
+        0 => RectF::new(spacing::LG, 228.0, mid - 8.0, 250.0),
+        1 => RectF::new(mid + 8.0, 228.0, width - spacing::LG, 250.0),
+        _ => RectF::new(spacing::LG, 254.0, width - spacing::LG, 276.0),
+    }
+}
+
+/// Returns `(slot, hotkey_box_rect, win_checkbox_rect)` for every field on the Shortcuts tab.
+#[must_use]
+pub fn settings_shortcut_slots(width: f32) -> Vec<(HotkeySlot, RectF, RectF)> {
+    let mut out = Vec::with_capacity(16);
+    let mid = width * 0.5;
+    let col_left_end = mid - 8.0;
+    let col_right_start = mid + 8.0;
+    let win_w = 50.0;
+
+    let top_left = [
+        HotkeySlot::PrimaryActivate,
+        HotkeySlot::ExtraActivate(0),
+        HotkeySlot::ExtraActivate(1),
+    ];
+    for (row, slot) in top_left.into_iter().enumerate() {
+        let top = 98.0 + row as f32 * 32.0;
+        let win_rect = RectF::new(col_left_end - win_w, top, col_left_end, top + 26.0);
+        let box_rect = RectF::new(spacing::LG + 104.0, top, win_rect.left - 6.0, top + 26.0);
+        out.push((slot, box_rect, win_rect));
+    }
+
+    let top_right = [
+        HotkeySlot::TextOnlyPaste,
+        HotkeySlot::SaveClipboard,
+        HotkeySlot::CopyAndSave,
+    ];
+    for (row, slot) in top_right.into_iter().enumerate() {
+        let top = 98.0 + row as f32 * 32.0;
+        let right_end = width - spacing::LG;
+        let win_rect = RectF::new(right_end - win_w, top, right_end, top + 26.0);
+        let box_rect = RectF::new(col_right_start + 104.0, top, win_rect.left - 6.0, top + 26.0);
+        out.push((slot, box_rect, win_rect));
+    }
+
+    for pos in 0..10 {
+        let (col_start, col_end, row) = if pos < 5 {
+            (spacing::LG, col_left_end, pos)
+        } else {
+            (col_right_start, width - spacing::LG, pos - 5)
+        };
+        let top = 286.0 + row as f32 * 32.0;
+        let win_rect = RectF::new(col_end - win_w, top, col_end, top + 26.0);
+        let box_rect = RectF::new(col_start + 54.0, top, win_rect.left - 6.0, top + 26.0);
+        out.push((HotkeySlot::LastTen(pos), box_rect, win_rect));
+    }
+    out
+}
+
+/// Returns `(slot, hotkey_box_rect, win_checkbox_rect)` for the 3 Copy Buffer cards (9 slots).
+#[must_use]
+pub fn settings_buffer_slots(width: f32) -> Vec<(HotkeySlot, RectF, RectF)> {
+    let mut out = Vec::with_capacity(9);
+    let inner_left = spacing::LG + 12.0;
+    let inner_w = (width - spacing::LG * 2.0 - 24.0).max(360.0);
+    let col_gap = 12.0;
+    let col_w = ((inner_w - col_gap * 2.0) / 3.0).floor();
+    let win_w = 48.0;
+
+    for buf in 0..3 {
+        let card_top = 100.0 + buf as f32 * 116.0;
+        let box_top = card_top + 56.0;
+        let slots = [
+            HotkeySlot::BufferCopy(buf),
+            HotkeySlot::BufferPaste(buf),
+            HotkeySlot::BufferCut(buf),
+        ];
+        for (c, slot) in slots.into_iter().enumerate() {
+            let x0 = inner_left + c as f32 * (col_w + col_gap);
+            let x1 = x0 + col_w;
+            let win_rect = RectF::new(x1 - win_w, box_top, x1, box_top + 28.0);
+            let box_rect = RectF::new(x0, box_top, win_rect.left - 4.0, box_top + 28.0);
+            out.push((slot, box_rect, win_rect));
+        }
+    }
+    out
 }
 
 #[must_use]
@@ -1929,16 +2251,36 @@ mod tests {
         assert_eq!(s.max_clips, Some(50_000));
         s.cycle_max_bytes();
         assert_eq!(s.max_total_bytes, Some(2 * 1024 * 1024 * 1024));
+        s.cycle_max_age();
+        assert_eq!(s.max_age_days, Some(7));
 
         let save = settings_save_rect(SETTINGS_WIDTH, SETTINGS_HEIGHT);
         assert_eq!(
             s.hit_test(SETTINGS_WIDTH, SETTINGS_HEIGHT, save.left + 8.0, save.top + 8.0),
             Some(SettingsHit::Save)
         );
-        let hk = settings_hotkey_rect(SETTINGS_WIDTH);
+        let shortcuts_tab = settings_tab_rects(SETTINGS_WIDTH)[1].1;
         assert_eq!(
-            s.hit_test(SETTINGS_WIDTH, SETTINGS_HEIGHT, hk.left + 8.0, hk.top + 8.0),
-            Some(SettingsHit::HotkeyButton)
+            s.hit_test(
+                SETTINGS_WIDTH,
+                SETTINGS_HEIGHT,
+                shortcuts_tab.left + 8.0,
+                shortcuts_tab.top + 8.0
+            ),
+            Some(SettingsHit::Tab(SettingsTab::Shortcuts))
+        );
+        s.active_tab = SettingsTab::Shortcuts;
+        let slots = settings_shortcut_slots(SETTINGS_WIDTH);
+        assert_eq!(slots.len(), 16);
+        let (slot, box_r, win_r) = slots[6];
+        assert_eq!(slot, HotkeySlot::LastTen(0));
+        assert_eq!(
+            s.hit_test(SETTINGS_WIDTH, SETTINGS_HEIGHT, box_r.left + 6.0, box_r.top + 6.0),
+            Some(SettingsHit::HotkeySlot(HotkeySlot::LastTen(0)))
+        );
+        assert_eq!(
+            s.hit_test(SETTINGS_WIDTH, SETTINGS_HEIGHT, win_r.left + 6.0, win_r.top + 6.0),
+            Some(SettingsHit::HotkeyWin(HotkeySlot::LastTen(0)))
         );
     }
 
