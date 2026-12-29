@@ -20,8 +20,9 @@ use windows_sys::Win32::System::Threading::{
     CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW,
-    RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL, VK_V,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOD_ALT,
+    MOD_CONTROL, MOD_SHIFT, MOD_WIN, MapVirtualKeyW, RegisterHotKey, SendInput, UnregisterHotKey,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -192,6 +193,7 @@ pub enum PopupAnchorMode {
     Caret,
     Cursor,
     Center,
+    Previous,
 }
 
 #[must_use]
@@ -233,14 +235,31 @@ fn cursor_point() -> (i32, i32) {
 
 #[must_use]
 pub fn position_popup_smart(width: i32, height: i32, mode: PopupAnchorMode) -> (i32, i32) {
+    position_popup_with_previous(width, height, mode, None)
+}
+
+#[must_use]
+pub fn position_popup_with_previous(
+    width: i32,
+    height: i32,
+    mode: PopupAnchorMode,
+    previous: Option<(i32, i32)>,
+) -> (i32, i32) {
+    if mode == PopupAnchorMode::Previous
+        && let Some((px, py)) = previous
+    {
+        return clamp_window_to_monitor(px, py, width, height);
+    }
     let anchor = match mode {
         PopupAnchorMode::Caret => caret_point().unwrap_or_else(cursor_point),
-        PopupAnchorMode::Cursor | PopupAnchorMode::Center => cursor_point(),
+        PopupAnchorMode::Cursor | PopupAnchorMode::Center | PopupAnchorMode::Previous => {
+            cursor_point()
+        }
     };
     let work = monitor_work_area(anchor.0, anchor.1);
     match mode {
         PopupAnchorMode::Center => optical_center_in_work_area(width, height, work),
-        PopupAnchorMode::Caret | PopupAnchorMode::Cursor => {
+        PopupAnchorMode::Caret | PopupAnchorMode::Cursor | PopupAnchorMode::Previous => {
             position_popup_near_anchor(anchor.0, anchor.1, width, height, work)
         }
     }
@@ -352,29 +371,50 @@ pub fn restore_foreground(hwnd: WindowHandle) -> bool {
 }
 
 pub fn send_ctrl_v() -> Result<(), Win32Error> {
-    // SAFETY: Pure key-code translation table lookup.
-    let ctrl_scan = unsafe { MapVirtualKeyW(u32::from(VK_CONTROL), MAPVK_VK_TO_VSC) } as u16;
-    let v_scan = unsafe { MapVirtualKeyW(u32::from(VK_V), MAPVK_VK_TO_VSC) } as u16;
+    send_key_combo(MOD_CONTROL, VK_V)
+}
 
-    let key = |vk: u16, scan: u16, flags: u32| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: scan,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
+pub fn send_key_combo(modifiers: u32, vk: u16) -> Result<(), Win32Error> {
+    let key = |code: u16, flags: u32| {
+        // SAFETY: Pure key-code translation table lookup.
+        let scan = unsafe { MapVirtualKeyW(u32::from(code), MAPVK_VK_TO_VSC) } as u16;
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: code,
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
             },
-        },
+        }
     };
 
-    let events = [
-        key(VK_CONTROL, ctrl_scan, 0),
-        key(VK_V, v_scan, 0),
-        key(VK_V, v_scan, KEYEVENTF_KEYUP),
-        key(VK_CONTROL, ctrl_scan, KEYEVENTF_KEYUP),
-    ];
+    let mut mods = Vec::with_capacity(4);
+    if modifiers & MOD_CONTROL != 0 {
+        mods.push(VK_CONTROL);
+    }
+    if modifiers & MOD_SHIFT != 0 {
+        mods.push(VK_SHIFT);
+    }
+    if modifiers & MOD_ALT != 0 {
+        mods.push(VK_MENU);
+    }
+    if modifiers & MOD_WIN != 0 {
+        mods.push(VK_LWIN);
+    }
+
+    let mut events = Vec::with_capacity(mods.len() * 2 + 2);
+    for &m in &mods {
+        events.push(key(m, 0));
+    }
+    events.push(key(vk, 0));
+    events.push(key(vk, KEYEVENTF_KEYUP));
+    for &m in mods.iter().rev() {
+        events.push(key(m, KEYEVENTF_KEYUP));
+    }
 
     // SAFETY: `events` is a contiguous initialized array of `INPUT` structs.
     let sent = unsafe {

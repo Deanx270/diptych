@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod error;
+pub mod hotkey;
 mod uia;
 pub mod window;
 
@@ -10,10 +11,11 @@ pub use clipboard::{
     write_clipboard_formats,
 };
 pub use error::Win32Error;
+pub use hotkey::{HotkeySpec, format_hotkey, parse_global_hotkey, parse_key_combo};
 pub use window::{
     PopupAnchorMode, SingleInstanceGuard, TrayIcon, WindowHandle, add_clipboard_listener,
     caret_or_cursor_point, clamp_window_to_monitor, from_wide_null, is_local_fixed_drive,
-    is_system_dark_mode, position_popup_smart, process_name_for_hwnd, register_global_hotkey,
-    remove_clipboard_listener, restore_foreground, send_ctrl_v, set_autostart, to_wide_null,
-    unregister_global_hotkey,
+    is_system_dark_mode, position_popup_smart, position_popup_with_previous, process_name_for_hwnd,
+    register_global_hotkey, remove_clipboard_listener, restore_foreground, send_ctrl_v,
+    send_key_combo, set_autostart, to_wide_null, unregister_global_hotkey,
 };
