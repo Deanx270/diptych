@@ -164,16 +164,19 @@ impl AppConfig {
         if let Some(dir) = &self.data_dir {
             return dir.join("diptych.db");
         }
-        if let Some(parent) = config_path.parent()
-            && config_path.exists()
-        {
-            return parent.join("data").join("diptych.db");
-        }
-        let base = std::env::var_os("LOCALAPPDATA")
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let local_base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Diptych");
-        base.join("diptych.db")
+        resolve_db_path_inner(
+            self.data_dir.as_deref(),
+            config_path,
+            exe_dir.as_deref(),
+            &local_base,
+        )
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -230,9 +233,49 @@ pub fn format_excluded_apps(apps: &[String]) -> String {
     apps.join("; ")
 }
 
+fn resolve_db_path_inner(
+    data_dir: Option<&Path>,
+    config_path: &Path,
+    exe_dir: Option<&Path>,
+    local_base: &Path,
+) -> PathBuf {
+    if let Some(dir) = data_dir {
+        return dir.join("diptych.db");
+    }
+    if let Some(parent) = config_path.parent()
+        && let Some(exe) = exe_dir
+        && parent == exe
+        && config_path.exists()
+    {
+        return parent.join("data").join("diptych.db");
+    }
+    local_base.join("diptych.db")
+}
+
 fn read_config(path: &Path) -> AppConfig {
     fs::read_to_string(path)
         .ok()
         .and_then(|raw| toml::from_str(&raw).ok())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roaming_config_keeps_local_appdata_db_path() {
+        let local = Path::new(r"C:\Users\me\AppData\Local\Diptych");
+        let exe_dir = Path::new(r"E:\Apps\Diptych");
+        let roaming_cfg = Path::new(r"C:\Users\me\AppData\Roaming\Diptych\config.toml");
+        assert_eq!(
+            resolve_db_path_inner(None, roaming_cfg, Some(exe_dir), local),
+            local.join("diptych.db")
+        );
+        let custom = Path::new(r"D:\Clips");
+        assert_eq!(
+            resolve_db_path_inner(Some(custom), roaming_cfg, Some(exe_dir), local),
+            custom.join("diptych.db")
+        );
+    }
 }
