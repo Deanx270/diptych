@@ -731,6 +731,8 @@ fn render_preview_pane(
         rect.bottom - pad - 42.0,
     );
 
+    let meta_top = content_rect.bottom - 42.0;
+
     match &state.preview {
         PreviewContent::Empty => {
             draw_text(
@@ -759,7 +761,7 @@ fn render_preview_pane(
                 content_rect.left,
                 content_rect.top,
                 content_rect.right,
-                (content_rect.bottom - 52.0).max(content_rect.top + 80.0),
+                (meta_top - 8.0).max(content_rect.top + 28.0),
             );
             fill_round(target, box_rect, radii::WELL, palette.bg_sunken);
             stroke_round(target, box_rect, radii::WELL, 1.0, palette.border_subtle);
@@ -787,7 +789,7 @@ fn render_preview_pane(
                 content_rect.left,
                 content_rect.top,
                 content_rect.right,
-                (content_rect.bottom - 66.0).max(content_rect.top + 96.0),
+                (meta_top - 26.0).max(content_rect.top + 36.0),
             );
             fill_round(target, img_box, radii::WELL, palette.bg_sunken);
             stroke_round(target, img_box, radii::WELL, 1.0, palette.border_subtle);
@@ -811,9 +813,9 @@ fn render_preview_pane(
                 &format!("{img_w} × {img_h} px · lossless"),
                 RectF::new(
                     content_rect.left,
-                    img_box.bottom + 6.0,
+                    img_box.bottom + 4.0,
                     content_rect.right,
-                    img_box.bottom + 24.0,
+                    meta_top - 2.0,
                 ),
                 TextStyle::Meta,
                 TextAlign::Leading,
