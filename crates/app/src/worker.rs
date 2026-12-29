@@ -419,11 +419,23 @@ impl WorkerHandle {
                             .read_format_bytes(id, &FormatId::new(FormatId::RTF))
                             .ok()
                             .map(|b| String::from_utf8_lossy(&b).into_owned());
-                        let png_bytes = store
-                            .read_thumbnail(id)
-                            .ok()
-                            .flatten()
-                            .or_else(|| store.read_format_bytes(id, &FormatId::new(FormatId::PNG)).ok());
+                        let png_meta = formats
+                            .iter()
+                            .find(|f| f.format.as_str() == FormatId::PNG);
+                        let png_bytes = if png_meta
+                            .is_some_and(|f| f.stored_size_bytes <= 12 * 1024 * 1024)
+                        {
+                            store
+                                .read_format_bytes(id, &FormatId::new(FormatId::PNG))
+                                .ok()
+                                .or_else(|| store.read_thumbnail(id).ok().flatten())
+                        } else {
+                            store
+                                .read_thumbnail(id)
+                                .ok()
+                                .flatten()
+                                .or_else(|| store.read_format_bytes(id, &FormatId::new(FormatId::PNG)).ok())
+                        };
                         emit(
                             &evt_tx,
                             notify_hwnd,
