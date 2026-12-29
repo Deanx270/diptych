@@ -18,11 +18,13 @@ use diptych_platform_win32::{
 };
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
-    D2dResources, FilterChip, GroupPrompt, POPUP_COMPACT_WIDTH, POPUP_HEIGHT, PopupGroup, PopupHit,
-    PopupRow, PopupState, PreviewContent, SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT,
-    STORAGE_WIDTH, SettingsHit, SettingsState, StorageHit, StorageRow, StorageState, ThemeMode,
+    D2dResources, FilterChip, GroupPrompt, POPUP_COMPACT_WIDTH, POPUP_HEIGHT, PROPERTIES_HEIGHT,
+    PROPERTIES_WIDTH, PopupGroup, PopupHit, PopupRow, PopupState, PreviewContent, PropertiesHit,
+    PropertiesState, SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT, STORAGE_WIDTH, SettingsHit,
+    SettingsState, StorageHit, StorageRow, StorageSortChoice, StorageState, ThemeMode,
     ThemePalette, apply_dwm_chrome, create_bitmap_from_png, decode_png_premul_bgra,
-    is_popup_header_drag, quick_slot_index_for_vk, render_popup, render_settings, render_storage,
+    is_popup_header_drag, quick_slot_index_for_vk, render_popup, render_properties,
+    render_settings, render_storage,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1HwndRenderTarget};
@@ -94,11 +96,13 @@ struct AppState {
     popup_hwnd: WindowHandle,
     storage_hwnd: WindowHandle,
     settings_hwnd: WindowHandle,
+    props_hwnd: WindowHandle,
     last_foreground: WindowHandle,
     d2d: D2dResources,
     popup_rt: Option<ID2D1HwndRenderTarget>,
     storage_rt: Option<ID2D1HwndRenderTarget>,
     settings_rt: Option<ID2D1HwndRenderTarget>,
+    props_rt: Option<ID2D1HwndRenderTarget>,
     popup_thumbs: HashMap<ClipId, ID2D1Bitmap>,
     storage_thumbs: HashMap<ClipId, ID2D1Bitmap>,
     thumb_inflight: HashSet<ClipId>,
@@ -109,6 +113,7 @@ struct AppState {
     popup: PopupState,
     storage: StorageState,
     settings: SettingsState,
+    props: PropertiesState,
     undo: UndoQueue,
     worker: WorkerHandle,
     tray: Option<TrayIcon>,
@@ -216,10 +221,12 @@ fn main() {
     let popup_class = to_wide_null("DiptychPopupWnd");
     let storage_class = to_wide_null("DiptychStorageWnd");
     let settings_class = to_wide_null("DiptychSettingsWnd");
+    let props_class = to_wide_null("DiptychPropsWnd");
     register_class(&msg_class, msg_wnd_proc, 0);
     register_class(&popup_class, popup_wnd_proc, CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS);
     register_class(&storage_class, storage_wnd_proc, CS_HREDRAW | CS_VREDRAW);
     register_class(&settings_class, settings_wnd_proc, CS_HREDRAW | CS_VREDRAW);
+    register_class(&props_class, props_wnd_proc, CS_HREDRAW | CS_VREDRAW);
 
     let msg_hwnd = create_window(
         0,
@@ -265,12 +272,24 @@ fn main() {
         SETTINGS_HEIGHT as i32 + 39,
         WindowHandle::NULL,
     );
+    let props_hwnd = create_window(
+        0,
+        &props_class,
+        "Diptych — Clip Properties",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        PROPERTIES_WIDTH as i32 + 16,
+        PROPERTIES_HEIGHT as i32 + 39,
+        WindowHandle::NULL,
+    );
 
     let theme_mode: ThemeMode = config.theme.into();
     let palette = ThemePalette::resolve(theme_mode, is_system_dark_mode());
     apply_dwm_chrome(popup_hwnd.0, palette.is_dark);
     apply_dwm_chrome(storage_hwnd.0, palette.is_dark);
     apply_dwm_chrome(settings_hwnd.0, palette.is_dark);
+    apply_dwm_chrome(props_hwnd.0, palette.is_dark);
 
     let popup_rt = d2d
         .create_target(popup_hwnd.0, POPUP_COMPACT_WIDTH as u32, POPUP_HEIGHT as u32)
@@ -280,6 +299,9 @@ fn main() {
         .ok();
     let settings_rt = d2d
         .create_target(settings_hwnd.0, SETTINGS_WIDTH as u32, SETTINGS_HEIGHT as u32)
+        .ok();
+    let props_rt = d2d
+        .create_target(props_hwnd.0, PROPERTIES_WIDTH as u32, PROPERTIES_HEIGHT as u32)
         .ok();
 
     let _ = add_clipboard_listener(msg_hwnd);
@@ -307,11 +329,13 @@ fn main() {
             popup_hwnd,
             storage_hwnd,
             settings_hwnd,
+            props_hwnd,
             last_foreground: WindowHandle::NULL,
             d2d,
             popup_rt,
             storage_rt,
             settings_rt,
+            props_rt,
             popup_thumbs: HashMap::new(),
             storage_thumbs: HashMap::new(),
             thumb_inflight: HashSet::new(),
@@ -322,6 +346,7 @@ fn main() {
             popup: PopupState::default(),
             storage: StorageState::default(),
             settings: SettingsState::default(),
+            props: PropertiesState::default(),
             undo: UndoQueue::new(UNDO_GRACE_MS),
             worker,
             tray,
@@ -783,7 +808,11 @@ fn send_paste_for_target(state: &AppState, target_hwnd: WindowHandle) {
 fn show_popup(state: &mut AppState, mode: PopupAnchorMode) {
     // SAFETY: Queries current foreground window before activating Diptych popup.
     let fg = WindowHandle::from_raw(unsafe { GetForegroundWindow() });
-    if fg != state.popup_hwnd && fg != state.storage_hwnd && fg != state.settings_hwnd {
+    if fg != state.popup_hwnd
+        && fg != state.storage_hwnd
+        && fg != state.settings_hwnd
+        && fg != state.props_hwnd
+    {
         state.last_foreground = fg;
     }
 
@@ -874,10 +903,79 @@ fn toggle_selected_pin(state: &mut AppState) {
     invalidate(state.popup_hwnd);
 }
 
+fn open_properties_for_selected(state: &mut AppState) {
+    let Some(row) = state.popup.selected_row().cloned() else {
+        return;
+    };
+    state.props = PropertiesState {
+        clip_id: Some(row.id),
+        kind_label: row.kind.badge().to_string(),
+        source_app: row.source_app,
+        age_label: row.age_label,
+        stored_bytes: row.size_bytes,
+        raw_bytes: row.raw_size_bytes,
+        formats_text: "Loading formats...".to_string(),
+        pinned: row.pinned,
+        group_id: row.group_id,
+        groups: state.popup.groups.clone(),
+        editable_text: None,
+        editing_text: false,
+        caret_visible: false,
+        hovered: None,
+        status: None,
+    };
+    state.worker.send(WorkerJob::LoadProperties(row.id));
+    unsafe {
+        ShowWindow(state.props_hwnd.as_raw(), SW_SHOW);
+        SetForegroundWindow(state.props_hwnd.as_raw());
+    }
+    invalidate(state.props_hwnd);
+}
+
+fn save_properties(state: &mut AppState, paste_after: bool) {
+    let Some(id) = state.props.clip_id else {
+        return;
+    };
+    let pinned = state.props.pinned;
+    let group_id = state.props.group_id;
+    state.worker.send(WorkerJob::SetClipPinned { id, pinned });
+    state.worker.send(WorkerJob::SetClipGroup { id, group_id });
+    if let Some(s) = state.summaries.get_mut(&id) {
+        s.pinned = pinned;
+        s.group_id = group_id;
+    }
+    state.index.set_pinned(id, pinned);
+    state.index.set_group(id, group_id);
+    if let Some(new_text) = state.props.editable_text.clone() {
+        state.worker.send(WorkerJob::UpdateClipText {
+            id,
+            new_text,
+            paste_after,
+            target_hwnd: state.last_foreground,
+        });
+    } else if paste_after {
+        state.worker.send(WorkerJob::PreparePaste {
+            id,
+            plain_text: false,
+            transform: None,
+            target_hwnd: state.last_foreground,
+            update_order: state.config.update_order_on_paste,
+        });
+    }
+    state.props.editing_text = false;
+    state.props.caret_visible = false;
+    state.props.hovered = None;
+    sync_caret_timer(state);
+    refresh_popup_results(state);
+    unsafe { ShowWindow(state.props_hwnd.as_raw(), SW_HIDE) };
+}
+
 fn sync_caret_timer(state: &AppState) {
     let active = state.popup.search_focused
         || state.popup.group_prompt.is_some()
-        || state.settings.editing_excluded;
+        || state.settings.editing_excluded
+        || state.storage.search_focused
+        || state.props.editing_text;
     // SAFETY: Installs or clears timer on the owned message window.
     unsafe {
         if active {
@@ -899,6 +997,12 @@ fn reset_caret_blink(state: &mut AppState) {
     }
     if state.settings.editing_excluded {
         state.settings.caret_visible = true;
+    }
+    if state.storage.search_focused {
+        state.storage.caret_visible = true;
+    }
+    if state.props.editing_text {
+        state.props.caret_visible = true;
     }
     sync_caret_timer(state);
 }
@@ -981,10 +1085,23 @@ fn show_storage(state: &mut AppState) {
 }
 
 fn request_storage_refresh(state: &AppState) {
+    let sort = match state.storage.sort {
+        StorageSortChoice::SizeDesc => StorageSort::SizeDesc,
+        StorageSortChoice::LastUsedDesc => StorageSort::LastUsedDesc,
+        StorageSortChoice::CreatedDesc => StorageSort::CreatedDesc,
+    };
+    let created_before_ms = state
+        .storage
+        .age_filter
+        .older_than_ms()
+        .map(|age| now_unix_ms().saturating_sub(age));
+    let text_filter = (!state.storage.query.trim().is_empty()).then(|| state.storage.query.clone());
     state.worker.send(WorkerJob::LoadStorage(StorageQuery {
         kind: state.storage.chip.filter_kind(),
         min_size_bytes: state.storage.chip.min_bytes(),
-        sort: StorageSort::SizeDesc,
+        text_filter,
+        created_before_ms,
+        sort,
         limit: 500,
         offset: 0,
         ..StorageQuery::default()
@@ -1105,6 +1222,53 @@ fn handle_worker_events(state: &mut AppState) {
                 }
                 state.index.set_group(id, group_id);
                 refresh_popup_results(state);
+            }
+            WorkerEvent::PropertiesLoaded { id, text, formats } => {
+                if state.props.clip_id != Some(id) {
+                    continue;
+                }
+                state.props.formats_text = if formats.is_empty() {
+                    "None".to_string()
+                } else {
+                    formats
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "{} ({})",
+                                f.format.as_str(),
+                                format_bytes(f.stored_size_bytes)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                };
+                state.props.editable_text = text;
+                state.props.editing_text = state.props.editable_text.is_some();
+                if state.props.editing_text {
+                    reset_caret_blink(state);
+                }
+                invalidate(state.props_hwnd);
+            }
+            WorkerEvent::ClipTextUpdated {
+                summary,
+                paste_after,
+                target_hwnd,
+            } => {
+                let id = summary.id;
+                state.summaries.insert(id, summary);
+                let all: Vec<ClipSummary> = state.summaries.values().cloned().collect();
+                state.index.rebuild(&all);
+                refresh_popup_results(state);
+                if paste_after {
+                    state.worker.send(WorkerJob::PreparePaste {
+                        id,
+                        plain_text: true,
+                        transform: None,
+                        target_hwnd,
+                        update_order: state.config.update_order_on_paste,
+                    });
+                }
+                invalidate(state.storage_hwnd);
             }
             WorkerEvent::ClipCaptured {
                 summary,
@@ -1416,9 +1580,11 @@ fn apply_theme_change(state: &AppState) {
     apply_dwm_chrome(state.popup_hwnd.0, dark);
     apply_dwm_chrome(state.storage_hwnd.0, dark);
     apply_dwm_chrome(state.settings_hwnd.0, dark);
+    apply_dwm_chrome(state.props_hwnd.0, dark);
     invalidate(state.popup_hwnd);
     invalidate(state.storage_hwnd);
     invalidate(state.settings_hwnd);
+    invalidate(state.props_hwnd);
 }
 
 fn client_size(hwnd: WindowHandle) -> (f32, f32) {
@@ -1525,6 +1691,14 @@ unsafe extern "system" fn msg_wnd_proc(
                     if state.settings.editing_excluded {
                         state.settings.caret_visible = !state.settings.caret_visible;
                         invalidate(state.settings_hwnd);
+                    }
+                    if state.storage.search_focused {
+                        state.storage.caret_visible = !state.storage.caret_visible;
+                        invalidate(state.storage_hwnd);
+                    }
+                    if state.props.editing_text {
+                        state.props.caret_visible = !state.props.caret_visible;
+                        invalidate(state.props_hwnd);
                     }
                 });
             }
@@ -1640,6 +1814,10 @@ unsafe extern "system" fn popup_wnd_proc(
                     queue_visible_popup_thumbs(state);
                     invalidate(state.popup_hwnd);
                 });
+                return 0;
+            }
+            if vk == VK_RETURN {
+                with_app(open_properties_for_selected);
                 return 0;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2207,7 +2385,9 @@ unsafe extern "system" fn storage_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) as i16) as f32 / 120.0;
             with_app(|state| {
-                state.storage.scroll_px = (state.storage.scroll_px - delta * 58.0).max(0.0);
+                let (_, h) = client_size(state.storage_hwnd);
+                let max_px = state.storage.max_scroll_px(h);
+                state.storage.scroll_px = (state.storage.scroll_px - delta * 58.0).clamp(0.0, max_px);
                 queue_visible_storage_thumbs(state);
                 invalidate(state.storage_hwnd);
             });
@@ -2219,9 +2399,11 @@ unsafe extern "system" fn storage_wnd_proc(
                 let mut cursor = IDC_ARROW;
                 with_app(|state| {
                     let (w, h) = client_size(state.storage_hwnd);
-                    if state.storage.hit_test(w, h, x, y).is_some() {
-                        cursor = IDC_HAND;
-                    }
+                    cursor = match state.storage.hit_test(w, h, x, y) {
+                        Some(StorageHit::SearchBox) => IDC_IBEAM,
+                        Some(_) => IDC_HAND,
+                        None => IDC_ARROW,
+                    };
                 });
                 set_cursor(cursor);
                 return 1;
@@ -2233,6 +2415,17 @@ unsafe extern "system" fn storage_wnd_proc(
             let (x, y) = lparam_point(lparam);
             with_app(|state| {
                 let (w, h) = client_size(state.storage_hwnd);
+                if state.storage.scrollbar_dragging {
+                    if let Some((track, thumb)) = state.storage.scrollbar_metrics(w, h) {
+                        let span = (track.height() - thumb.height()).max(1.0);
+                        let ratio = (y - state.storage.scrollbar_drag_offset_y - track.top) / span;
+                        if state.storage.scroll_to_ratio(ratio, h) {
+                            queue_visible_storage_thumbs(state);
+                            invalidate(state.storage_hwnd);
+                        }
+                    }
+                    return;
+                }
                 let next = state.storage.hit_test(w, h, x, y);
                 if next != state.storage.hovered {
                     state.storage.hovered = next;
@@ -2241,18 +2434,88 @@ unsafe extern "system" fn storage_wnd_proc(
             });
             0
         }
-        WM_MOUSELEAVE => {
+        WM_LBUTTONUP => {
+            let mut release = false;
             with_app(|state| {
-                if state.storage.hovered.take().is_some() {
+                if state.storage.scrollbar_dragging {
+                    state.storage.scrollbar_dragging = false;
+                    release = true;
+                    invalidate(state.storage_hwnd);
+                }
+            });
+            if release {
+                unsafe { ReleaseCapture() };
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|state| {
+                if state.storage.scrollbar_dragging {
+                    state.storage.scrollbar_dragging = false;
                     invalidate(state.storage_hwnd);
                 }
             });
             0
         }
+        WM_MOUSELEAVE => {
+            with_app(|state| {
+                if !state.storage.scrollbar_dragging && state.storage.hovered.take().is_some() {
+                    invalidate(state.storage_hwnd);
+                }
+            });
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            with_app(|state| {
+                if state.storage.search_focused {
+                    if vk == VK_BACK {
+                        state.storage.query.pop();
+                        state.storage.scroll_px = 0.0;
+                        reset_caret_blink(state);
+                        request_storage_refresh(state);
+                        invalidate(state.storage_hwnd);
+                    } else if vk == VK_ESCAPE {
+                        if !state.storage.query.is_empty() {
+                            state.storage.query.clear();
+                            state.storage.scroll_px = 0.0;
+                            reset_caret_blink(state);
+                            request_storage_refresh(state);
+                        } else {
+                            state.storage.search_focused = false;
+                            sync_caret_timer(state);
+                        }
+                        invalidate(state.storage_hwnd);
+                    }
+                } else if vk == VK_ESCAPE {
+                    unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+            });
+            0
+        }
+        WM_CHAR => {
+            let unit = wparam as u32;
+            if let Some(ch) = char::from_u32(unit)
+                && !ch.is_control()
+            {
+                with_app(|state| {
+                    if state.storage.search_focused {
+                        state.storage.query.push(ch);
+                        state.storage.scroll_px = 0.0;
+                        reset_caret_blink(state);
+                        request_storage_refresh(state);
+                        invalidate(state.storage_hwnd);
+                    }
+                });
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
+            let mut capture_sb = false;
             with_app(|state| {
                 let (w, h) = client_size(state.storage_hwnd);
+                state.storage.search_focused = false;
                 if let Some(hit) = state.storage.hit_test(w, h, x, y) {
                     match hit {
                         StorageHit::FilterChip(chip) => {
@@ -2260,6 +2523,45 @@ unsafe extern "system" fn storage_wnd_proc(
                             state.storage.scroll_px = 0.0;
                             state.storage.selected.clear();
                             request_storage_refresh(state);
+                        }
+                        StorageHit::SearchBox => {
+                            state.storage.search_focused = true;
+                            reset_caret_blink(state);
+                        }
+                        StorageHit::SearchClear => {
+                            state.storage.query.clear();
+                            state.storage.scroll_px = 0.0;
+                            state.storage.search_focused = true;
+                            reset_caret_blink(state);
+                            request_storage_refresh(state);
+                        }
+                        StorageHit::CycleAge => {
+                            state.storage.age_filter = state.storage.age_filter.next();
+                            state.storage.scroll_px = 0.0;
+                            request_storage_refresh(state);
+                        }
+                        StorageHit::CycleSort => {
+                            state.storage.sort = state.storage.sort.next();
+                            state.storage.scroll_px = 0.0;
+                            request_storage_refresh(state);
+                        }
+                        StorageHit::ScrollbarThumb => {
+                            if let Some((_, thumb)) = state.storage.scrollbar_metrics(w, h) {
+                                state.storage.scrollbar_dragging = true;
+                                state.storage.scrollbar_drag_offset_y = y - thumb.top;
+                                capture_sb = true;
+                            }
+                        }
+                        StorageHit::ScrollbarTrack => {
+                            if let Some((track, thumb)) = state.storage.scrollbar_metrics(w, h) {
+                                let span = (track.height() - thumb.height()).max(1.0);
+                                let ratio = (y - track.top - thumb.height() * 0.5) / span;
+                                state.storage.scroll_to_ratio(ratio, h);
+                                state.storage.scrollbar_dragging = true;
+                                state.storage.scrollbar_drag_offset_y = thumb.height() * 0.5;
+                                capture_sb = true;
+                                queue_visible_storage_thumbs(state);
+                            }
                         }
                         StorageHit::Checkbox(id) => {
                             state.storage.toggle_select(id);
@@ -2315,12 +2617,22 @@ unsafe extern "system" fn storage_wnd_proc(
                         }
                         StorageHit::Undo => undo_last_delete(state),
                     }
-                    invalidate(state.storage_hwnd);
                 }
+                sync_caret_timer(state);
+                invalidate(state.storage_hwnd);
             });
+            if capture_sb {
+                unsafe { SetCapture(hwnd) };
+            }
             0
         }
         WM_CLOSE => {
+            with_app(|state| {
+                state.storage.search_focused = false;
+                state.storage.scrollbar_dragging = false;
+                state.storage.hovered = None;
+                sync_caret_timer(state);
+            });
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             0
         }
@@ -2549,6 +2861,161 @@ unsafe extern "system" fn settings_wnd_proc(
                 state.pending_hotkey = None;
                 state.settings.editing_excluded = false;
                 state.settings.hovered = None;
+                sync_caret_timer(state);
+            });
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn props_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            let (w, h) = client_size(WindowHandle::from_raw(hwnd));
+            with_app(|state| {
+                if let Some(rt) = &state.props_rt {
+                    unsafe {
+                        let _ = rt.Resize(&D2D_SIZE_U {
+                            width: w as u32,
+                            height: h as u32,
+                        });
+                    }
+                }
+            });
+            0
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe { BeginPaint(hwnd, &mut ps) };
+            with_app(|state| {
+                let (w, h) = client_size(state.props_hwnd);
+                let palette = active_palette(state);
+                if let Some(rt) = &state.props_rt {
+                    render_properties(rt, &state.d2d, palette, &state.props, w, h);
+                }
+            });
+            unsafe { EndPaint(hwnd, &ps) };
+            0
+        }
+        WM_SETCURSOR => {
+            if (lparam as u32 & 0xffff) == HTCLIENT {
+                let (x, y) = cursor_client_point(hwnd);
+                let mut cursor = IDC_ARROW;
+                with_app(|state| {
+                    let (w, h) = client_size(state.props_hwnd);
+                    cursor = match state.props.hit_test(w, h, x, y) {
+                        Some(PropertiesHit::TextInput) => IDC_IBEAM,
+                        Some(_) => IDC_HAND,
+                        None => IDC_ARROW,
+                    };
+                });
+                set_cursor(cursor);
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_MOUSEMOVE => {
+            track_mouse_leave(hwnd);
+            let (x, y) = lparam_point(lparam);
+            with_app(|state| {
+                let (w, h) = client_size(state.props_hwnd);
+                let next = state.props.hit_test(w, h, x, y);
+                if next != state.props.hovered {
+                    state.props.hovered = next;
+                    invalidate(state.props_hwnd);
+                }
+            });
+            0
+        }
+        WM_MOUSELEAVE => {
+            with_app(|state| {
+                if state.props.hovered.take().is_some() {
+                    invalidate(state.props_hwnd);
+                }
+            });
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_point(lparam);
+            with_app(|state| {
+                let (w, h) = client_size(state.props_hwnd);
+                state.props.editing_text = false;
+                if let Some(hit) = state.props.hit_test(w, h, x, y) {
+                    match hit {
+                        PropertiesHit::TogglePin => state.props.pinned = !state.props.pinned,
+                        PropertiesHit::CycleGroup => state.props.cycle_group(),
+                        PropertiesHit::TextInput => {
+                            state.props.editing_text = true;
+                            reset_caret_blink(state);
+                        }
+                        PropertiesHit::Cancel => {
+                            state.props.hovered = None;
+                            unsafe { ShowWindow(hwnd, SW_HIDE) };
+                        }
+                        PropertiesHit::Save => save_properties(state, false),
+                        PropertiesHit::SaveAndPaste => save_properties(state, true),
+                    }
+                }
+                sync_caret_timer(state);
+                invalidate(state.props_hwnd);
+            });
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            with_app(|state| match vk {
+                VK_ESCAPE => {
+                    state.props.editing_text = false;
+                    state.props.hovered = None;
+                    sync_caret_timer(state);
+                    unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+                VK_BACK if state.props.editing_text => {
+                    if let Some(body) = state.props.editable_text.as_mut() {
+                        body.pop();
+                    }
+                    reset_caret_blink(state);
+                    invalidate(state.props_hwnd);
+                }
+                VK_RETURN if state.props.editing_text => {
+                    if let Some(body) = state.props.editable_text.as_mut() {
+                        body.push('\n');
+                    }
+                    reset_caret_blink(state);
+                    invalidate(state.props_hwnd);
+                }
+                _ => {}
+            });
+            0
+        }
+        WM_CHAR => {
+            let unit = wparam as u32;
+            if let Some(ch) = char::from_u32(unit)
+                && !ch.is_control()
+            {
+                with_app(|state| {
+                    if state.props.editing_text
+                        && let Some(body) = state.props.editable_text.as_mut()
+                    {
+                        body.push(ch);
+                        reset_caret_blink(state);
+                        invalidate(state.props_hwnd);
+                    }
+                });
+            }
+            0
+        }
+        WM_CLOSE => {
+            with_app(|state| {
+                state.props.editing_text = false;
+                state.props.hovered = None;
                 sync_caret_timer(state);
             });
             unsafe { ShowWindow(hwnd, SW_HIDE) };

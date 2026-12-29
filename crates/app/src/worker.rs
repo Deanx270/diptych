@@ -1,17 +1,17 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use diptych_capture::{
-    THUMBNAIL_MAX_EDGE, encode_dib_to_png, generate_png_thumbnail, prepare_clip,
-    synthesize_dib_from_png,
+    THUMBNAIL_MAX_EDGE, encode_bgra_to_png, encode_dib_to_png, generate_png_thumbnail,
+    parse_hdrop_paths, prepare_clip, synthesize_dib_from_png,
 };
 use diptych_core::{
     ClipId, ClipSummary, FormatId, FormatPolicy, GroupId, PrivacyFlags, RawClip, RetentionPolicy,
     TextTransform, apply_text_transform,
 };
-use diptych_platform_win32::{WindowHandle, is_local_fixed_drive};
+use diptych_platform_win32::{WindowHandle, is_local_fixed_drive, shell_thumbnail_bgra};
 use diptych_store::{
     ClipStore, DeleteReport, GroupRecord, InsertOutcome, StorageQuery, StorageSummary,
     StoreOptions, StoredFormatMeta,
@@ -38,6 +38,13 @@ pub enum WorkerJob {
     SetClipGroup {
         id: ClipId,
         group_id: Option<GroupId>,
+    },
+    LoadProperties(ClipId),
+    UpdateClipText {
+        id: ClipId,
+        new_text: String,
+        paste_after: bool,
+        target_hwnd: WindowHandle,
     },
     Capture {
         raw: RawClip,
@@ -93,6 +100,16 @@ pub enum WorkerEvent {
     ClipGroupChanged {
         id: ClipId,
         group_id: Option<GroupId>,
+    },
+    PropertiesLoaded {
+        id: ClipId,
+        text: Option<String>,
+        formats: Vec<StoredFormatMeta>,
+    },
+    ClipTextUpdated {
+        summary: ClipSummary,
+        paste_after: bool,
+        target_hwnd: WindowHandle,
     },
     ClipCaptured {
         summary: ClipSummary,
@@ -225,6 +242,35 @@ impl WorkerHandle {
                             Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
                         }
                     }
+                    WorkerJob::LoadProperties(id) => {
+                        let formats = store.clip_formats_meta(id).unwrap_or_default();
+                        let text = store
+                            .read_format_bytes(id, &FormatId::new(FormatId::UNICODE_TEXT))
+                            .ok()
+                            .and_then(|b| diptych_capture::decode_utf16_le_text(&b));
+                        emit(
+                            &evt_tx,
+                            notify_hwnd,
+                            WorkerEvent::PropertiesLoaded { id, text, formats },
+                        );
+                    }
+                    WorkerJob::UpdateClipText {
+                        id,
+                        new_text,
+                        paste_after,
+                        target_hwnd,
+                    } => match store.update_clip_text(id, &new_text) {
+                        Ok(summary) => emit(
+                            &evt_tx,
+                            notify_hwnd,
+                            WorkerEvent::ClipTextUpdated {
+                                summary,
+                                paste_after,
+                                target_hwnd,
+                            },
+                        ),
+                        Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                    },
                     WorkerJob::Capture { raw, privacy } => {
                         if let Ok(prepared) = prepare_clip(raw, privacy, &format_policy) {
                             let ephemeral_warning = (!prepared.ephemeral_paths.is_empty()).then(|| {
@@ -323,7 +369,22 @@ impl WorkerHandle {
                                 }
                                 (generated, label)
                             } else {
-                                (None, None)
+                                let shell_thumb = store
+                                    .read_format_bytes(id, &FormatId::new(FormatId::HDROP))
+                                    .ok()
+                                    .and_then(|hdrop| parse_hdrop_paths(&hdrop).into_iter().next())
+                                    .and_then(|first_path| {
+                                        let p = Path::new(&first_path);
+                                        shell_thumbnail_bgra(p, THUMBNAIL_MAX_EDGE, true)
+                                            .or_else(|| {
+                                                shell_thumbnail_bgra(p, THUMBNAIL_MAX_EDGE, false)
+                                            })
+                                    })
+                                    .and_then(|(w, h, bgra)| encode_bgra_to_png(w, h, &bgra));
+                                if let Some(ref thumb) = shell_thumb {
+                                    let _ = store.set_thumbnail(id, thumb);
+                                }
+                                (shell_thumb, None)
                             }
                         };
                         if let Some(png_bytes) = thumb_opt {
