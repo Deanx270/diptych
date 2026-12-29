@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use diptych_core::{ClipId, ClipKind, GroupId, format_bytes};
+use diptych_core::{ClipId, ClipKind, GroupId, TextTransform, format_bytes};
 
 use crate::theme::spacing;
 
@@ -17,6 +17,7 @@ pub const POPUP_TEXT_ROW_DOUBLE: f32 = 50.0;
 pub const POPUP_IMG_ROW_MIN: f32 = 36.0;
 pub const POPUP_IMG_ROW_MAX: f32 = 68.0;
 pub const POPUP_SLOT_GUTTER: f32 = 22.0;
+pub const POPUP_SCROLLBAR_WIDTH: f32 = 8.0;
 
 pub const STORAGE_WIDTH: f32 = 900.0;
 pub const STORAGE_HEIGHT: f32 = 600.0;
@@ -243,6 +244,9 @@ pub enum PopupHit {
     GroupDelete(GroupId),
     GroupPromptInput,
     MoveTarget(Option<GroupId>),
+    SpecialPaste(TextTransform),
+    ScrollbarTrack,
+    ScrollbarThumb,
     Row(usize),
     PasteButton,
     PreviewToggle,
@@ -257,6 +261,9 @@ pub struct PopupState {
     pub thumb_dims: HashMap<ClipId, (u32, u32)>,
     pub selected: usize,
     pub scroll_offset: usize,
+    pub wheel_accum: i32,
+    pub scrollbar_dragging: bool,
+    pub scrollbar_drag_offset_y: f32,
     pub search_focused: bool,
     pub caret_visible: bool,
     pub hovered: Option<PopupHit>,
@@ -265,6 +272,7 @@ pub struct PopupState {
     pub groups: Vec<PopupGroup>,
     pub group_prompt: Option<GroupPrompt>,
     pub move_picker_open: bool,
+    pub special_paste_open: bool,
     pub always_on_top: bool,
     pub preview_open: bool,
     pub preview_clip_id: Option<ClipId>,
@@ -276,7 +284,10 @@ pub struct PopupState {
 impl PopupState {
     #[must_use]
     pub fn show_group_bar(&self) -> bool {
-        self.groups_open || self.group_prompt.is_some() || self.move_picker_open
+        self.groups_open
+            || self.group_prompt.is_some()
+            || self.move_picker_open
+            || self.special_paste_open
     }
 
     #[must_use]
@@ -320,6 +331,22 @@ impl PopupState {
             0.0
         };
         let max_x = width - spacing::SM - 2.0 - add_w - del_w - if del_w > 0.0 { 4.0 } else { 0.0 };
+
+        if self.special_paste_open {
+            for t in TextTransform::QUICK_BAR {
+                let w = (t.short_label().len() as f32 * 6.8 + 14.0).max(38.0);
+                if x + w > width - spacing::SM - 2.0 {
+                    break;
+                }
+                out.push((
+                    PopupHit::SpecialPaste(t),
+                    t.short_label().to_string(),
+                    RectF::new(x, top, x + w, bottom),
+                ));
+                x += w + 4.0;
+            }
+            return out;
+        }
 
         if self.move_picker_open {
             let none_w = 40.0;
@@ -491,6 +518,70 @@ impl PopupState {
         }
     }
 
+    #[must_use]
+    pub fn max_scroll_offset(&self, width: f32, height: f32) -> usize {
+        if self.rows.is_empty() {
+            return 0;
+        }
+        let list_rect = popup_list_rect_for(width, height, self.preview_open, self.show_group_bar());
+        let list_h = list_rect.height().max(POPUP_TEXT_ROW_SINGLE);
+        let list_w = list_rect.width();
+        let mut sum = 0.0;
+        let mut first_fit = self.rows.len();
+        for idx in (0..self.rows.len()).rev() {
+            let h = self.row_height(&self.rows[idx], list_w);
+            if sum > 0.0 && sum + h > list_h {
+                break;
+            }
+            sum += h;
+            first_fit = idx;
+        }
+        first_fit
+    }
+
+    pub fn scroll_by(&mut self, delta_rows: isize, width: f32, height: f32) -> bool {
+        let max_off = self.max_scroll_offset(width, height);
+        let next = (self.scroll_offset as isize + delta_rows).clamp(0, max_off as isize) as usize;
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            return true;
+        }
+        false
+    }
+
+    pub fn scroll_to_ratio(&mut self, ratio: f32, width: f32, height: f32) -> bool {
+        let max_off = self.max_scroll_offset(width, height);
+        let next = (ratio.clamp(0.0, 1.0) * max_off as f32).round() as usize;
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            return true;
+        }
+        false
+    }
+
+    #[must_use]
+    pub fn scrollbar_metrics(&self, width: f32, height: f32) -> Option<(RectF, RectF)> {
+        let max_off = self.max_scroll_offset(width, height);
+        if max_off == 0 || self.rows.is_empty() {
+            return None;
+        }
+        let list_rect = popup_list_rect_for(width, height, self.preview_open, self.show_group_bar());
+        let track = RectF::new(
+            list_rect.right - POPUP_SCROLLBAR_WIDTH,
+            list_rect.top,
+            list_rect.right,
+            list_rect.bottom,
+        );
+        let track_h = track.height().max(1.0);
+        let total = self.rows.len() as f32;
+        let visible = (total - max_off as f32).max(1.0);
+        let thumb_h = ((visible / total) * track_h).clamp(24.0, track_h);
+        let progress = (self.scroll_offset.min(max_off) as f32) / max_off as f32;
+        let thumb_top = track.top + (track_h - thumb_h) * progress;
+        let thumb = RectF::new(track.left, thumb_top, track.right, thumb_top + thumb_h);
+        Some((track, thumb))
+    }
+
     pub fn move_selection(&mut self, delta: isize, width: f32, height: f32) {
         if self.rows.is_empty() {
             return;
@@ -545,6 +636,14 @@ impl PopupState {
             }
         }
         let list_rect = popup_list_rect_for(width, height, self.preview_open, self.show_group_bar());
+        if let Some((track, thumb)) = self.scrollbar_metrics(width, height) {
+            if thumb.contains(x, y) {
+                return Some(PopupHit::ScrollbarThumb);
+            }
+            if track.contains(x, y) {
+                return Some(PopupHit::ScrollbarTrack);
+            }
+        }
         if list_rect.contains(x, y) {
             for (idx, rect) in self.visible_layout(width, height) {
                 if rect.contains(x, y) {
@@ -1111,6 +1210,25 @@ mod tests {
         state.chip = FilterChip::All;
         state.query = "foo".to_string();
         assert!(!state.should_show_slots());
+    }
+
+    #[test]
+    fn wheel_scroll_moves_viewport_without_changing_selection() {
+        let mut state = PopupState {
+            rows: (1..=30).map(|i| row(i, ClipKind::Text, 64)).collect(),
+            selected: 0,
+            ..PopupState::default()
+        };
+        let max_off = state.max_scroll_offset(POPUP_COMPACT_WIDTH, POPUP_HEIGHT);
+        assert!(max_off > 0);
+        assert!(state.scroll_by(3, POPUP_COMPACT_WIDTH, POPUP_HEIGHT));
+        assert_eq!(state.scroll_offset, 3);
+        assert_eq!(state.selected, 0);
+        assert!(state.scrollbar_metrics(POPUP_COMPACT_WIDTH, POPUP_HEIGHT).is_some());
+        assert!(state.scroll_to_ratio(1.0, POPUP_COMPACT_WIDTH, POPUP_HEIGHT));
+        assert_eq!(state.scroll_offset, max_off);
+        assert!(!state.scroll_by(5, POPUP_COMPACT_WIDTH, POPUP_HEIGHT));
+        assert_eq!(state.selected, 0);
     }
 
     #[test]

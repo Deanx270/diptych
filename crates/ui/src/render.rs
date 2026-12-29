@@ -312,6 +312,13 @@ pub fn render_popup(
 
     let show_slots = state.should_show_slots();
     let gutter_x = list_rect.left + POPUP_SLOT_GUTTER;
+    let scrollbar = state.scrollbar_metrics(width, height);
+    let sb_inset = if scrollbar.is_some() {
+        crate::state::POPUP_SCROLLBAR_WIDTH
+    } else {
+        0.0
+    };
+    let row_right_edge = list_rect.right - sb_inset;
 
     if state.rows.is_empty() {
         draw_line(
@@ -342,7 +349,7 @@ pub fn render_popup(
             let paint_rect = RectF::new(
                 row_rect.left,
                 row_rect.top,
-                row_rect.right,
+                row_right_edge,
                 row_rect.bottom.min(list_rect.bottom),
             );
             last_bottom = paint_rect.bottom;
@@ -373,7 +380,7 @@ pub fn render_popup(
                         target,
                         gutter_x,
                         row_rect.top,
-                        row_rect.right,
+                        row_right_edge,
                         row_rect.top,
                         palette.border_subtle,
                     );
@@ -406,16 +413,16 @@ pub fn render_popup(
             }
 
             let content_left = gutter_x + spacing::SM;
-            let content_right = row_rect.right - spacing::SM - if row.pinned { 28.0 } else { 0.0 };
+            let content_right = row_right_edge - spacing::SM - if row.pinned { 28.0 } else { 0.0 };
             if row.pinned {
                 draw_text(
                     target,
                     res,
                     "PIN",
                     RectF::new(
-                        row_rect.right - 34.0,
+                        row_right_edge - 34.0,
                         row_rect.top + 2.0,
-                        row_rect.right - spacing::SM,
+                        row_right_edge - spacing::SM,
                         row_rect.top + 18.0,
                     ),
                     TextStyle::Meta,
@@ -540,6 +547,33 @@ pub fn render_popup(
             );
         }
         pop_clip(target);
+    }
+
+    if let Some((track, thumb)) = scrollbar {
+        let active = state.scrollbar_dragging
+            || matches!(
+                state.hovered,
+                Some(PopupHit::ScrollbarThumb | PopupHit::ScrollbarTrack)
+            );
+        if active {
+            fill_rect(target, track, palette.bg_elevated);
+        }
+        let thumb_w = if active { 6.0 } else { 4.0 };
+        let cx = (track.left + track.right) * 0.5;
+        let pill = RectF::new(
+            cx - thumb_w * 0.5,
+            thumb.top + 2.0,
+            cx + thumb_w * 0.5,
+            (thumb.bottom - 2.0).max(thumb.top + 10.0),
+        );
+        let color = if state.scrollbar_dragging {
+            palette.accent_ring
+        } else if active {
+            palette.border_strong
+        } else {
+            palette.border_strong.with_alpha(150)
+        };
+        fill_round(target, pill, thumb_w * 0.5, color);
     }
 
     let footer_top = height - POPUP_FOOTER_HEIGHT;
