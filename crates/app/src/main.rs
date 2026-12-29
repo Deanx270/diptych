@@ -29,10 +29,10 @@ use diptych_ui::{
     COMPARE_HEIGHT, COMPARE_LINE_HEIGHT, COMPARE_WIDTH, CompareState, D2dResources, FilterChip,
     GroupPrompt, POPUP_MAX_HEIGHT, POPUP_MAX_WIDTH, POPUP_MIN_HEIGHT, POPUP_MIN_WIDTH,
     POPUP_PREVIEW_EXTRA, PROPERTIES_HEIGHT, PROPERTIES_WIDTH,
-    PopupGroup, PopupHit, PopupRow, PopupState, PreviewContent, PropertiesHit, PropertiesState,
+    PopupGroup, PopupHit, PopupRow, PopupState, PropertiesHit, PropertiesState,
     SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT, STORAGE_WIDTH, SettingsHit, SettingsState,
     StorageHit, StorageRow, StorageSortChoice, StorageState, ThemeMode, ThemePalette,
-    apply_dwm_chrome, compute_line_diff, create_bitmap_from_png, decode_png_premul_bgra,
+    apply_dwm_chrome, compute_line_diff, create_bitmap_from_png,
     is_popup_header_drag, quick_slot_index_for_vk, render_compare, render_popup,
     render_properties, render_settings, render_storage,
 };
@@ -90,7 +90,8 @@ const UNDO_GRACE_MS: i64 = 5_000;
 const CARET_BLINK_MS: u32 = 530;
 const DRAG_HIDE_DELAY_MS: u32 = 450;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const MAX_CACHED_THUMBS: usize = 256;
+const MAX_POPUP_THUMBS: usize = 48;
+const MAX_STORAGE_THUMBS: usize = 48;
 
 const MENU_OPEN: usize = 1001;
 const MENU_STORAGE: usize = 1002;
@@ -460,18 +461,10 @@ fn main() {
     let popup_rt = d2d
         .create_target(popup_hwnd.0, init_popup_w as u32, init_popup_h as u32)
         .ok();
-    let storage_rt = d2d
-        .create_target(storage_hwnd.0, STORAGE_WIDTH as u32, STORAGE_HEIGHT as u32)
-        .ok();
-    let settings_rt = d2d
-        .create_target(settings_hwnd.0, SETTINGS_WIDTH as u32, SETTINGS_HEIGHT as u32)
-        .ok();
-    let props_rt = d2d
-        .create_target(props_hwnd.0, PROPERTIES_WIDTH as u32, PROPERTIES_HEIGHT as u32)
-        .ok();
-    let compare_rt = d2d
-        .create_target(compare_hwnd.0, COMPARE_WIDTH as u32, COMPARE_HEIGHT as u32)
-        .ok();
+    let storage_rt = None;
+    let settings_rt = None;
+    let props_rt = None;
+    let compare_rt = None;
 
     let _ = add_clipboard_listener(msg_hwnd);
     let taskbar_created_msg = register_taskbar_created_msg();
@@ -752,7 +745,26 @@ fn queue_visible_popup_thumbs(state: &mut AppState) {
     }
 }
 
+fn ensure_target(
+    slot: &mut Option<ID2D1HwndRenderTarget>,
+    d2d: &D2dResources,
+    hwnd: WindowHandle,
+    default_w: f32,
+    default_h: f32,
+) {
+    if slot.is_some() {
+        return;
+    }
+    let (w, h) = client_size(hwnd);
+    let tw = if w >= 1.0 { w.round() as u32 } else { default_w as u32 };
+    let th = if h >= 1.0 { h.round() as u32 } else { default_h as u32 };
+    *slot = d2d.create_target(hwnd.0, tw.max(1), th.max(1)).ok();
+}
+
 fn queue_visible_storage_thumbs(state: &mut AppState) {
+    if unsafe { IsWindowVisible(state.storage_hwnd.as_raw()) } == 0 {
+        return;
+    }
     let (w, h) = client_size(state.storage_hwnd);
     for id in state.storage.visible_thumb_ids(w, h) {
         if state.storage_thumbs.contains_key(&id) || state.thumb_inflight.contains(&id) {
@@ -810,18 +822,23 @@ fn toggle_preview_pane(state: &mut AppState) {
     if state.popup.preview_open {
         state.popup.preview_clip_id = None;
         request_selected_preview(state);
+    } else {
+        state.popup.clear_preview_data();
+        state.worker.send(WorkerJob::TrimMemory);
     }
     invalidate(state.popup_hwnd);
 }
 
 fn request_selected_preview(state: &mut AppState) {
+    if !state.popup.preview_open {
+        return;
+    }
     let next_id = state.popup.selected_row().map(|r| r.id);
     if next_id == state.popup.preview_clip_id {
         return;
     }
+    state.popup.clear_preview_data();
     state.popup.preview_clip_id = next_id;
-    state.popup.preview = PreviewContent::Empty;
-    state.popup.preview_formats.clear();
     if let Some(id) = next_id {
         state.worker.send(WorkerJob::LoadPreview(id));
     }
@@ -861,6 +878,13 @@ fn open_settings(state: &mut AppState) {
         hovered: None,
         config_path: state.config_path.display().to_string(),
     };
+    ensure_target(
+        &mut state.settings_rt,
+        &state.d2d,
+        state.settings_hwnd,
+        SETTINGS_WIDTH,
+        SETTINGS_HEIGHT,
+    );
     unsafe {
         ShowWindow(state.settings_hwnd.as_raw(), SW_SHOW);
         SetForegroundWindow(state.settings_hwnd.as_raw());
@@ -1082,6 +1106,12 @@ fn hide_popup(state: &mut AppState) {
     state.popup.special_paste_open = false;
     state.popup.wheel_accum = 0;
     state.popup.scrollbar_dragging = false;
+    state.popup.clear_preview_data();
+    let (w, h) = client_size(state.popup_hwnd);
+    let keep: HashSet<ClipId> = state.popup.visible_thumb_ids(w, h).into_iter().collect();
+    state.popup_thumbs.retain(|id, _| keep.contains(id));
+    state.popup.thumb_dims.retain(|id, _| keep.contains(id));
+    state.worker.send(WorkerJob::TrimMemory);
     sync_caret_timer(state);
     unsafe {
         ShowWindow(state.popup_hwnd.as_raw(), SW_HIDE);
@@ -1231,6 +1261,13 @@ fn open_properties_for_selected(state: &mut AppState) {
         status: None,
     };
     state.worker.send(WorkerJob::LoadProperties(row.id));
+    ensure_target(
+        &mut state.props_rt,
+        &state.d2d,
+        state.props_hwnd,
+        PROPERTIES_WIDTH,
+        PROPERTIES_HEIGHT,
+    );
     unsafe {
         ShowWindow(state.props_hwnd.as_raw(), SW_SHOW);
         SetForegroundWindow(state.props_hwnd.as_raw());
@@ -1382,6 +1419,13 @@ fn track_mouse_leave(hwnd: HWND) {
 }
 
 fn show_storage(state: &mut AppState) {
+    ensure_target(
+        &mut state.storage_rt,
+        &state.d2d,
+        state.storage_hwnd,
+        STORAGE_WIDTH,
+        STORAGE_HEIGHT,
+    );
     request_storage_refresh(state);
     unsafe {
         ShowWindow(state.storage_hwnd.as_raw(), SW_SHOW);
@@ -1619,6 +1663,7 @@ fn handle_worker_events(state: &mut AppState) {
                 html,
                 rtf,
                 png_bytes,
+                png_dims,
                 formats,
             } => {
                 if state.popup.preview_clip_id != Some(id) {
@@ -1631,9 +1676,9 @@ fn handle_worker_events(state: &mut AppState) {
                 state.popup.preview_text_raw = text;
                 state.popup.preview_html = html;
                 state.popup.preview_rtf = rtf;
-                state.popup.preview_png = png_bytes.and_then(|png| {
-                    decode_png_premul_bgra(&png).map(|(w, h, _)| (w, h, png))
-                });
+                state.popup.preview_png = png_bytes
+                    .zip(png_dims)
+                    .map(|(png, (w, h))| (w, h, png));
                 state.popup.apply_preview_mode();
                 invalidate(state.popup_hwnd);
             }
@@ -1643,28 +1688,40 @@ fn handle_worker_events(state: &mut AppState) {
                 upgraded_preview,
             } => {
                 state.thumb_inflight.remove(&id);
-                if state.popup_thumbs.len() >= MAX_CACHED_THUMBS {
-                    state.popup_thumbs.clear();
-                    state.popup.thumb_dims.clear();
+                let popup_visible = unsafe { IsWindowVisible(state.popup_hwnd.as_raw()) } != 0;
+                let storage_visible = unsafe { IsWindowVisible(state.storage_hwnd.as_raw()) } != 0;
+                if popup_visible {
+                    if state.popup_thumbs.len() >= MAX_POPUP_THUMBS {
+                        let (w, h) = client_size(state.popup_hwnd);
+                        let keep: HashSet<ClipId> =
+                            state.popup.visible_thumb_ids(w, h).into_iter().collect();
+                        state.popup_thumbs.retain(|cid, _| keep.contains(cid));
+                        state.popup.thumb_dims.retain(|cid, _| keep.contains(cid));
+                    }
+                    if let Some(rt) = &state.popup_rt
+                        && let Some(bmp) = create_bitmap_from_png(rt, &png_bytes)
+                    {
+                        // SAFETY: Valid bitmap created against `popup_rt`.
+                        let sz = unsafe { bmp.GetSize() };
+                        state
+                            .popup
+                            .thumb_dims
+                            .insert(id, (sz.width.max(1.0) as u32, sz.height.max(1.0) as u32));
+                        state.popup_thumbs.insert(id, bmp);
+                    }
                 }
-                if state.storage_thumbs.len() >= MAX_CACHED_THUMBS {
-                    state.storage_thumbs.clear();
-                }
-                if let Some(rt) = &state.popup_rt
-                    && let Some(bmp) = create_bitmap_from_png(rt, &png_bytes)
-                {
-                    // SAFETY: Valid bitmap created against `popup_rt`.
-                    let sz = unsafe { bmp.GetSize() };
-                    state
-                        .popup
-                        .thumb_dims
-                        .insert(id, (sz.width.max(1.0) as u32, sz.height.max(1.0) as u32));
-                    state.popup_thumbs.insert(id, bmp);
-                }
-                if let Some(rt) = &state.storage_rt
-                    && let Some(bmp) = create_bitmap_from_png(rt, &png_bytes)
-                {
-                    state.storage_thumbs.insert(id, bmp);
+                if storage_visible {
+                    if state.storage_thumbs.len() >= MAX_STORAGE_THUMBS {
+                        let (w, h) = client_size(state.storage_hwnd);
+                        let keep: HashSet<ClipId> =
+                            state.storage.visible_thumb_ids(w, h).into_iter().collect();
+                        state.storage_thumbs.retain(|cid, _| keep.contains(cid));
+                    }
+                    if let Some(rt) = &state.storage_rt
+                        && let Some(bmp) = create_bitmap_from_png(rt, &png_bytes)
+                    {
+                        state.storage_thumbs.insert(id, bmp);
+                    }
                 }
                 if let Some(new_label) = upgraded_preview {
                     if let Some(s) = state.summaries.get_mut(&id) {
@@ -1829,6 +1886,13 @@ fn handle_worker_events(state: &mut AppState) {
                     removed,
                     scroll_px: 0.0,
                 };
+                ensure_target(
+                    &mut state.compare_rt,
+                    &state.d2d,
+                    state.compare_hwnd,
+                    COMPARE_WIDTH,
+                    COMPARE_HEIGHT,
+                );
                 unsafe {
                     ShowWindow(state.compare_hwnd.as_raw(), SW_SHOW);
                     SetForegroundWindow(state.compare_hwnd.as_raw());
@@ -3886,6 +3950,15 @@ unsafe extern "system" fn storage_wnd_proc(
             with_app(|state| {
                 let (w, h) = client_size(state.storage_hwnd);
                 let palette = active_palette(state);
+                if unsafe { IsWindowVisible(hwnd) } != 0 {
+                    ensure_target(
+                        &mut state.storage_rt,
+                        &state.d2d,
+                        state.storage_hwnd,
+                        STORAGE_WIDTH,
+                        STORAGE_HEIGHT,
+                    );
+                }
                 if let Some(rt) = &state.storage_rt {
                     render_storage(
                         rt,
@@ -4157,6 +4230,9 @@ unsafe extern "system" fn storage_wnd_proc(
                 state.storage.search_focused = false;
                 state.storage.scrollbar_dragging = false;
                 state.storage.hovered = None;
+                state.storage_thumbs.clear();
+                state.storage_rt = None;
+                state.worker.send(WorkerJob::TrimMemory);
                 sync_caret_timer(state);
             });
             unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -4195,6 +4271,15 @@ unsafe extern "system" fn settings_wnd_proc(
             with_app(|state| {
                 let (w, h) = client_size(state.settings_hwnd);
                 let palette = active_palette(state);
+                if unsafe { IsWindowVisible(hwnd) } != 0 {
+                    ensure_target(
+                        &mut state.settings_rt,
+                        &state.d2d,
+                        state.settings_hwnd,
+                        SETTINGS_WIDTH,
+                        SETTINGS_HEIGHT,
+                    );
+                }
                 if let Some(rt) = &state.settings_rt {
                     render_settings(rt, &state.d2d, palette, &state.settings, w, h);
                 }
@@ -4387,6 +4472,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 state.pending_hotkey = None;
                 state.settings.editing_excluded = false;
                 state.settings.hovered = None;
+                state.settings_rt = None;
                 sync_caret_timer(state);
             });
             unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -4423,6 +4509,15 @@ unsafe extern "system" fn props_wnd_proc(
             with_app(|state| {
                 let (w, h) = client_size(state.props_hwnd);
                 let palette = active_palette(state);
+                if unsafe { IsWindowVisible(hwnd) } != 0 {
+                    ensure_target(
+                        &mut state.props_rt,
+                        &state.d2d,
+                        state.props_hwnd,
+                        PROPERTIES_WIDTH,
+                        PROPERTIES_HEIGHT,
+                    );
+                }
                 if let Some(rt) = &state.props_rt {
                     render_properties(rt, &state.d2d, palette, &state.props, w, h);
                 }
@@ -4542,6 +4637,7 @@ unsafe extern "system" fn props_wnd_proc(
             with_app(|state| {
                 state.props.editing_text = false;
                 state.props.hovered = None;
+                state.props_rt = None;
                 sync_caret_timer(state);
             });
             unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -4578,6 +4674,15 @@ unsafe extern "system" fn compare_wnd_proc(
             with_app(|state| {
                 let (w, h) = client_size(state.compare_hwnd);
                 let palette = active_palette(state);
+                if unsafe { IsWindowVisible(hwnd) } != 0 {
+                    ensure_target(
+                        &mut state.compare_rt,
+                        &state.d2d,
+                        state.compare_hwnd,
+                        COMPARE_WIDTH,
+                        COMPARE_HEIGHT,
+                    );
+                }
                 if let Some(rt) = &state.compare_rt {
                     render_compare(rt, &state.d2d, palette, &state.compare, w, h);
                 }
@@ -4598,10 +4703,18 @@ unsafe extern "system" fn compare_wnd_proc(
             0
         }
         WM_KEYDOWN if wparam as u16 == VK_ESCAPE => {
+            with_app(|state| {
+                state.compare.lines.clear();
+                state.compare_rt = None;
+            });
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             0
         }
         WM_CLOSE => {
+            with_app(|state| {
+                state.compare.lines.clear();
+                state.compare_rt = None;
+            });
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             0
         }

@@ -765,6 +765,16 @@ impl PopupState {
             .collect()
     }
 
+    pub fn clear_preview_data(&mut self) {
+        self.preview_clip_id = None;
+        self.preview = PreviewContent::Empty;
+        self.preview_text_raw = None;
+        self.preview_html = None;
+        self.preview_rtf = None;
+        self.preview_png = None;
+        self.preview_formats.clear();
+    }
+
     pub fn apply_preview_mode(&mut self) {
         self.preview = match self.preview_mode {
             PreviewMode::Auto => {

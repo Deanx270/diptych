@@ -143,6 +143,7 @@ pub enum WorkerJob {
     BackupDatabase,
     RestoreDatabase(PathBuf),
     CompactDatabase,
+    TrimMemory,
     RunRetention,
     Shutdown,
 }
@@ -189,6 +190,7 @@ pub enum WorkerEvent {
         html: Option<String>,
         rtf: Option<String>,
         png_bytes: Option<Vec<u8>>,
+        png_dims: Option<(u32, u32)>,
         formats: Vec<StoredFormatMeta>,
     },
     ThumbnailLoaded {
@@ -422,7 +424,8 @@ impl WorkerHandle {
                         let png_meta = formats
                             .iter()
                             .find(|f| f.format.as_str() == FormatId::PNG);
-                        let png_bytes = if png_meta
+                        const PREVIEW_MAX_EDGE: u32 = 768;
+                        let raw_png = if png_meta
                             .is_some_and(|f| f.stored_size_bytes <= 12 * 1024 * 1024)
                         {
                             store
@@ -436,6 +439,21 @@ impl WorkerHandle {
                                 .flatten()
                                 .or_else(|| store.read_format_bytes(id, &FormatId::new(FormatId::PNG)).ok())
                         };
+                        let (png_bytes, png_dims) = match raw_png {
+                            Some(raw) => {
+                                let dims = diptych_capture::png_dimensions(&raw);
+                                let display = if let Some((w, h)) = dims
+                                    && w.max(h) > PREVIEW_MAX_EDGE
+                                {
+                                    diptych_capture::generate_png_thumbnail(&raw, PREVIEW_MAX_EDGE)
+                                        .unwrap_or(raw)
+                                } else {
+                                    raw
+                                };
+                                (Some(display), dims)
+                            }
+                            None => (None, None),
+                        };
                         emit(
                             &evt_tx,
                             notify_hwnd,
@@ -445,6 +463,7 @@ impl WorkerHandle {
                                 html,
                                 rtf,
                                 png_bytes,
+                                png_dims,
                                 formats,
                             },
                         );
@@ -871,6 +890,9 @@ impl WorkerHandle {
                         }
                         Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
                     },
+                    WorkerJob::TrimMemory => {
+                        store.shrink_memory();
+                    }
                     WorkerJob::UpdatePolicies {
                         format_policy: next_fmt,
                         retention_policy: next_ret,
