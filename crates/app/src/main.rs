@@ -27,14 +27,13 @@ use diptych_platform_win32::{
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
     COMPARE_HEIGHT, COMPARE_LINE_HEIGHT, COMPARE_WIDTH, CompareState, D2dResources, FilterChip,
-    GroupPrompt, POPUP_MAX_HEIGHT, POPUP_MAX_WIDTH, POPUP_MIN_HEIGHT, POPUP_MIN_WIDTH,
-    POPUP_PREVIEW_EXTRA, PROPERTIES_HEIGHT, PROPERTIES_WIDTH,
-    PopupGroup, PopupHit, PopupRow, PopupState, PropertiesHit, PropertiesState,
-    SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT, STORAGE_WIDTH, SettingsHit, SettingsState,
-    StorageHit, StorageRow, StorageSortChoice, StorageState, ThemeMode, ThemePalette,
-    apply_dwm_chrome, compute_line_diff, create_bitmap_from_png,
-    is_popup_header_drag, quick_slot_index_for_vk, render_compare, render_popup,
-    render_properties, render_settings, render_storage,
+    GroupPrompt, HotkeySlot, POPUP_MAX_HEIGHT, POPUP_MAX_WIDTH, POPUP_MIN_HEIGHT, POPUP_MIN_WIDTH,
+    POPUP_PREVIEW_EXTRA, PROPERTIES_HEIGHT, PROPERTIES_WIDTH, PopupGroup, PopupHit, PopupRow,
+    PopupState, PropertiesHit, PropertiesState, SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT,
+    STORAGE_WIDTH, SettingsField, SettingsHit, SettingsState, SettingsTab, StorageHit, StorageRow,
+    StorageSortChoice, StorageState, ThemeMode, ThemePalette, apply_dwm_chrome, compute_line_diff,
+    create_bitmap_from_png, is_popup_header_drag, quick_slot_index_for_vk, render_compare,
+    render_popup, render_properties, render_settings, render_storage,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1HwndRenderTarget};
@@ -79,16 +78,24 @@ use crate::worker::{
 };
 
 const HOTKEY_ID: i32 = 1;
+const HOTKEY_ACTIVATE_2: i32 = 2;
+const HOTKEY_ACTIVATE_3: i32 = 3;
+const HOTKEY_TEXT_ONLY_PASTE: i32 = 4;
+const HOTKEY_SAVE_CLIPBOARD: i32 = 5;
+const HOTKEY_COPY_AND_SAVE: i32 = 6;
 const HOTKEY_BUFFER_BASE: i32 = 10;
+const HOTKEY_LAST_TEN_BASE: i32 = 30;
 const TRAY_ID: u32 = 1;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 2;
 const WM_APP_SHOW_POPUP: u32 = WM_APP + 3;
 const TIMER_UNDO_FLUSH: usize = 1;
 const TIMER_CARET_BLINK: usize = 2;
 const TIMER_DRAG_HIDE: usize = 3;
+const TIMER_COPY_AND_SAVE: usize = 4;
 const UNDO_GRACE_MS: i64 = 5_000;
 const CARET_BLINK_MS: u32 = 530;
 const DRAG_HIDE_DELAY_MS: u32 = 450;
+const COPY_AND_SAVE_DELAY_MS: u32 = 140;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const MAX_POPUP_THUMBS: usize = 48;
 const MAX_STORAGE_THUMBS: usize = 48;
@@ -207,7 +214,6 @@ struct AppState {
     config: AppConfig,
     config_path: PathBuf,
     active_hotkey: HotkeySpec,
-    pending_hotkey: Option<HotkeySpec>,
     theme_mode: ThemeMode,
     paused: bool,
     registered: RegisteredFormats,
@@ -244,7 +250,7 @@ struct AppState {
     pending_delete_confirm: bool,
     copy_buffers: [Option<ClipFormats>; 3],
     pending_copy_buffer: Option<usize>,
-    buffer_hotkey_status: Vec<String>,
+    extra_hotkey_status: Vec<String>,
     last_capture_ms: i64,
     taskbar_created_msg: u32,
     undo: UndoQueue,
@@ -469,9 +475,8 @@ fn main() {
 
     let _ = add_clipboard_listener(msg_hwnd);
     let taskbar_created_msg = register_taskbar_created_msg();
-    let active_hotkey = parse_global_hotkey(&config.hotkey).unwrap_or_default();
-    let hotkey_warning = try_register_hotkey(msg_hwnd, &active_hotkey);
-    let buffer_hotkey_status = register_copy_buffer_hotkeys(msg_hwnd, &config.copy_buffers);
+    let (active_hotkey, hotkey_warning, extra_hotkey_status) =
+        register_all_hotkeys(msg_hwnd, &config);
 
     let icon = load_app_icon();
     let tooltip = tray_tooltip(&active_hotkey, hotkey_warning.is_some());
@@ -486,7 +491,6 @@ fn main() {
             config,
             config_path,
             active_hotkey,
-            pending_hotkey: None,
             theme_mode,
             paused: false,
             registered,
@@ -523,7 +527,7 @@ fn main() {
             pending_delete_confirm: false,
             copy_buffers: [None, None, None],
             pending_copy_buffer: None,
-            buffer_hotkey_status,
+            extra_hotkey_status,
             last_capture_ms: 0,
             taskbar_created_msg,
             undo: UndoQueue::new(UNDO_GRACE_MS),
@@ -548,10 +552,8 @@ fn main() {
     APP.with(|cell| {
         if let Some(mut state) = cell.borrow_mut().take() {
             flush_all_pending_deletes(&mut state);
-            unregister_global_hotkey(state.msg_hwnd, HOTKEY_ID);
-            for offset in 0..9 {
-                unregister_global_hotkey(state.msg_hwnd, HOTKEY_BUFFER_BASE + offset);
-            }
+            let _ = state.config.save(&state.config_path);
+            unregister_all_hotkeys(state.msg_hwnd);
             remove_clipboard_listener(state.msg_hwnd);
             flush_ole_clipboard();
             state.worker.shutdown();
@@ -863,10 +865,48 @@ fn tray_tooltip(spec: &HotkeySpec, conflict: bool) -> String {
 }
 
 fn open_settings(state: &mut AppState) {
-    state.pending_hotkey = None;
+    let active_tab = state.settings.active_tab;
+    let extra_activate_hotkeys = [
+        state.config.extra_activate_slot(0).unwrap_or("").to_string(),
+        state.config.extra_activate_slot(1).unwrap_or("").to_string(),
+    ];
+    let last_ten_hotkeys: [String; 10] = std::array::from_fn(|i| {
+        state.config.last_ten_slot(i).unwrap_or("").to_string()
+    });
+    let buffer_hotkeys: [[String; 3]; 3] = std::array::from_fn(|b| {
+        let cfg = &state.config.copy_buffers[b];
+        [
+            cfg.copy_hotkey.clone().unwrap_or_default(),
+            cfg.paste_hotkey.clone().unwrap_or_default(),
+            cfg.cut_hotkey.clone().unwrap_or_default(),
+        ]
+    });
+    let buffer_filled = [
+        state.copy_buffers[0].is_some(),
+        state.copy_buffers[1].is_some(),
+        state.copy_buffers[2].is_some(),
+    ];
+    let included_apps = if state.config.included_apps.is_empty() {
+        "*".to_string()
+    } else {
+        format_excluded_apps(&state.config.included_apps)
+    };
     state.settings = SettingsState {
+        active_tab,
         hotkey_label: state.active_hotkey.label.clone(),
-        recording_hotkey: false,
+        extra_activate_hotkeys,
+        text_only_paste_hotkey: state.config.text_only_paste_hotkey.clone().unwrap_or_default(),
+        save_clipboard_hotkey: state.config.save_clipboard_hotkey.clone().unwrap_or_default(),
+        copy_and_save_hotkey: state.config.copy_and_save_hotkey.clone().unwrap_or_default(),
+        last_ten_hotkeys,
+        last_ten_send_paste: state.config.last_ten_send_paste,
+        last_ten_update_order: state.config.last_ten_update_order,
+        last_ten_use_active_group: state.config.last_ten_use_active_group,
+        buffer_hotkeys,
+        buffer_filled,
+        recording_slot: None,
+        recording_live_label: String::new(),
+        recording_win: false,
         hotkey_error: state.hotkey_warning.clone(),
         theme: state.theme_mode,
         placement: state.config.placement.into(),
@@ -876,8 +916,10 @@ fn open_settings(state: &mut AppState) {
         update_order_on_paste: state.config.update_order_on_paste,
         max_clips: state.config.max_clips,
         max_total_bytes: state.config.max_total_bytes,
+        max_age_days: state.config.max_age_days,
+        included_apps,
         excluded_apps: format_excluded_apps(&state.config.excluded_apps),
-        editing_excluded: false,
+        active_field: None,
         caret_visible: false,
         hovered: None,
         config_path: state.config_path.display().to_string(),
@@ -896,42 +938,111 @@ fn open_settings(state: &mut AppState) {
     invalidate(state.settings_hwnd);
 }
 
-fn start_hotkey_recording(state: &mut AppState) {
-    if !state.settings.recording_hotkey {
-        unregister_global_hotkey(state.msg_hwnd, HOTKEY_ID);
-        state.settings.recording_hotkey = true;
+fn start_hotkey_recording(state: &mut AppState, slot: HotkeySlot, force_win: Option<bool>) {
+    if state.settings.recording_slot.is_none() {
+        unregister_all_hotkeys(state.msg_hwnd);
     }
+    state.settings.recording_win = force_win.unwrap_or_else(|| state.settings.slot_has_win(slot));
+    state.settings.recording_slot = Some(slot);
     update_live_hotkey_preview(state);
 }
 
 fn stop_hotkey_recording(state: &mut AppState) {
-    if state.settings.recording_hotkey {
-        state.settings.recording_hotkey = false;
-        let warn = try_register_hotkey(state.msg_hwnd, &state.active_hotkey);
+    if state.settings.recording_slot.take().is_some() {
+        state.settings.recording_live_label.clear();
+        state.settings.recording_win = false;
+        let (active, warn, extra) = register_all_hotkeys(state.msg_hwnd, &state.config);
+        state.active_hotkey = active;
         state.hotkey_warning = warn;
+        state.extra_hotkey_status = extra;
+    }
+}
+
+fn toggle_slot_win_modifier(state: &mut AppState, slot: HotkeySlot) {
+    if state.settings.recording_slot == Some(slot) {
+        state.settings.recording_win = !state.settings.recording_win;
+        update_live_hotkey_preview(state);
+        return;
+    }
+    let current = state.settings.slot_value(slot).trim().to_string();
+    if current.is_empty() {
+        start_hotkey_recording(state, slot, Some(true));
+        return;
+    }
+    let Some(spec) = parse_global_hotkey(&current) else {
+        start_hotkey_recording(state, slot, Some(true));
+        return;
+    };
+    let next_mods = spec.modifiers ^ MOD_WIN;
+    let is_fn_key = (0x70..=0x7B).contains(&spec.vk);
+    if next_mods == 0 && !is_fn_key {
+        state.settings.hotkey_error =
+            Some("Keep at least one modifier (Ctrl, Shift, Alt, Win) or F1–F12".to_string());
+        return;
+    }
+    if let Some(label) = format_hotkey(next_mods, spec.vk) {
+        state.settings.set_slot_value(slot, label);
+        state.settings.hotkey_error = None;
     }
 }
 
 fn save_settings(state: &mut AppState) {
-    state.settings.recording_hotkey = false;
-    if let Some(candidate) = state.pending_hotkey.take() {
-        unregister_global_hotkey(state.msg_hwnd, HOTKEY_ID);
-        if let Some(err) = try_register_hotkey(state.msg_hwnd, &candidate) {
-            let _ = try_register_hotkey(state.msg_hwnd, &state.active_hotkey);
-            state.settings.hotkey_error = Some(err);
-            state.settings.hotkey_label = state.active_hotkey.label.clone();
-            invalidate(state.settings_hwnd);
-            return;
-        }
-        state.active_hotkey = candidate.clone();
-        state.config.hotkey = candidate.label;
-        state.hotkey_warning = None;
+    state.settings.recording_slot = None;
+    state.settings.recording_live_label.clear();
+    state.settings.recording_win = false;
+
+    let primary_raw = state.settings.hotkey_label.trim();
+    let Some(primary_spec) = parse_global_hotkey(primary_raw) else {
+        state.settings.active_tab = SettingsTab::Shortcuts;
+        state.settings.hotkey_error = Some("Open Diptych requires a valid global shortcut".to_string());
+        invalidate(state.settings_hwnd);
+        return;
+    };
+
+    state.config.hotkey = primary_spec.label;
+    state.config.activate_hotkeys_extra = state
+        .settings
+        .extra_activate_hotkeys
+        .iter()
+        .map(|s| s.trim().to_string())
+        .collect();
+    let opt_str = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    state.config.text_only_paste_hotkey = opt_str(&state.settings.text_only_paste_hotkey);
+    state.config.save_clipboard_hotkey = opt_str(&state.settings.save_clipboard_hotkey);
+    state.config.copy_and_save_hotkey = opt_str(&state.settings.copy_and_save_hotkey);
+    state.config.last_ten_hotkeys = state
+        .settings
+        .last_ten_hotkeys
+        .iter()
+        .map(|s| s.trim().to_string())
+        .collect();
+    state.config.last_ten_send_paste = state.settings.last_ten_send_paste;
+    state.config.last_ten_update_order = state.settings.last_ten_update_order;
+    state.config.last_ten_use_active_group = state.settings.last_ten_use_active_group;
+    for (cfg, hotkeys) in state
+        .config
+        .copy_buffers
+        .iter_mut()
+        .zip(state.settings.buffer_hotkeys.iter())
+    {
+        cfg.copy_hotkey = opt_str(&hotkeys[0]);
+        cfg.paste_hotkey = opt_str(&hotkeys[1]);
+        cfg.cut_hotkey = opt_str(&hotkeys[2]);
+    }
+
+    unregister_all_hotkeys(state.msg_hwnd);
+    let (active, warn, extra) = register_all_hotkeys(state.msg_hwnd, &state.config);
+    state.active_hotkey = active;
+    state.hotkey_warning = warn.clone();
+    state.extra_hotkey_status = extra;
+    if let Some(tray) = state.tray.as_mut() {
+        let _ = tray.set_tooltip(&tray_tooltip(&state.active_hotkey, warn.is_some()));
+    }
+    if warn.is_none() {
         state.popup.status_hint = None;
-        if let Some(tray) = state.tray.as_mut() {
-            let _ = tray.set_tooltip(&tray_tooltip(&state.active_hotkey, false));
-        }
-    } else {
-        state.hotkey_warning = try_register_hotkey(state.msg_hwnd, &state.active_hotkey);
     }
 
     state.theme_mode = state.settings.theme;
@@ -943,6 +1054,13 @@ fn save_settings(state: &mut AppState) {
     state.config.update_order_on_paste = state.settings.update_order_on_paste;
     state.config.max_clips = state.settings.max_clips;
     state.config.max_total_bytes = state.settings.max_total_bytes;
+    state.config.max_age_days = state.settings.max_age_days;
+    let parsed_included = parse_excluded_apps(&state.settings.included_apps);
+    state.config.included_apps = if parsed_included.iter().all(|s| s == "*") {
+        Vec::new()
+    } else {
+        parsed_included
+    };
     state.config.excluded_apps = parse_excluded_apps(&state.settings.excluded_apps);
 
     if let Ok(exe) = std::env::current_exe() {
@@ -954,8 +1072,7 @@ fn save_settings(state: &mut AppState) {
     });
     let _ = state.config.save(&state.config_path);
     apply_theme_change(state);
-    state.settings.editing_excluded = false;
-    state.settings.recording_hotkey = false;
+    state.settings.active_field = None;
     state.settings.hovered = None;
     sync_caret_timer(state);
     unsafe {
@@ -1130,43 +1247,142 @@ fn hide_popup(state: &mut AppState) {
     }
 }
 
-fn register_copy_buffer_hotkeys(
+fn unregister_all_hotkeys(msg_hwnd: WindowHandle) {
+    for id in [
+        HOTKEY_ID,
+        HOTKEY_ACTIVATE_2,
+        HOTKEY_ACTIVATE_3,
+        HOTKEY_TEXT_ONLY_PASTE,
+        HOTKEY_SAVE_CLIPBOARD,
+        HOTKEY_COPY_AND_SAVE,
+    ] {
+        unregister_global_hotkey(msg_hwnd, id);
+    }
+    for offset in 0..9 {
+        unregister_global_hotkey(msg_hwnd, HOTKEY_BUFFER_BASE + offset);
+    }
+    for pos in 0..10 {
+        unregister_global_hotkey(msg_hwnd, HOTKEY_LAST_TEN_BASE + pos);
+    }
+}
+
+fn register_optional_hotkey(
     msg_hwnd: WindowHandle,
-    configs: &[crate::config::CopyBufferConfig; 3],
-) -> Vec<String> {
+    id: i32,
+    name: &str,
+    raw: Option<&str>,
+    status: &mut Vec<String>,
+) {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    match parse_global_hotkey(text) {
+        Some(spec) => {
+            let ok = register_global_hotkey(
+                msg_hwnd,
+                id,
+                spec.modifiers | MOD_NOREPEAT,
+                u32::from(spec.vk),
+            )
+            .is_ok();
+            status.push(format!(
+                "{name}: {} ({})",
+                spec.label,
+                if ok { "OK" } else { "in use" }
+            ));
+        }
+        None => status.push(format!("{name}: invalid '{text}'")),
+    }
+}
+
+fn register_all_hotkeys(
+    msg_hwnd: WindowHandle,
+    config: &AppConfig,
+) -> (HotkeySpec, Option<String>, Vec<String>) {
+    let primary = parse_global_hotkey(&config.hotkey).unwrap_or_default();
+    let warning = try_register_hotkey(msg_hwnd, &primary);
     let mut status = Vec::new();
-    for (slot, cfg) in configs.iter().enumerate() {
+
+    register_optional_hotkey(
+        msg_hwnd,
+        HOTKEY_ACTIVATE_2,
+        "Open (Alt 2)",
+        config.extra_activate_slot(0),
+        &mut status,
+    );
+    register_optional_hotkey(
+        msg_hwnd,
+        HOTKEY_ACTIVATE_3,
+        "Open (Alt 3)",
+        config.extra_activate_slot(1),
+        &mut status,
+    );
+    register_optional_hotkey(
+        msg_hwnd,
+        HOTKEY_TEXT_ONLY_PASTE,
+        "Text Only Paste",
+        config.text_only_paste_hotkey.as_deref(),
+        &mut status,
+    );
+    register_optional_hotkey(
+        msg_hwnd,
+        HOTKEY_SAVE_CLIPBOARD,
+        "Save Clipboard",
+        config.save_clipboard_hotkey.as_deref(),
+        &mut status,
+    );
+    register_optional_hotkey(
+        msg_hwnd,
+        HOTKEY_COPY_AND_SAVE,
+        "Copy & Save",
+        config.copy_and_save_hotkey.as_deref(),
+        &mut status,
+    );
+    for pos in 0..10 {
+        let label = format!("Position {}", pos + 1);
+        register_optional_hotkey(
+            msg_hwnd,
+            HOTKEY_LAST_TEN_BASE + pos as i32,
+            &label,
+            config.last_ten_slot(pos),
+            &mut status,
+        );
+    }
+    for (slot, cfg) in config.copy_buffers.iter().enumerate() {
         let ops = [
             ("Copy", cfg.copy_hotkey.as_deref(), 0),
             ("Paste", cfg.paste_hotkey.as_deref(), 1),
             ("Cut", cfg.cut_hotkey.as_deref(), 2),
         ];
-        for (label, raw, op) in ops {
-            let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let id = HOTKEY_BUFFER_BASE + (slot as i32) * 3 + op;
-            match parse_global_hotkey(text) {
-                Some(spec) => {
-                    let ok = register_global_hotkey(
-                        msg_hwnd,
-                        id,
-                        spec.modifiers | MOD_NOREPEAT,
-                        u32::from(spec.vk),
-                    )
-                    .is_ok();
-                    status.push(format!(
-                        "Buffer {} {label}: {} ({})",
-                        slot + 1,
-                        spec.label,
-                        if ok { "OK" } else { "in use" }
-                    ));
-                }
-                None => status.push(format!("Buffer {} {label}: invalid '{text}'", slot + 1)),
-            }
+        for (op_name, raw, op) in ops {
+            let label = format!("Buffer {} {op_name}", slot + 1);
+            register_optional_hotkey(
+                msg_hwnd,
+                HOTKEY_BUFFER_BASE + (slot as i32) * 3 + op,
+                &label,
+                raw,
+                &mut status,
+            );
         }
     }
-    status
+    (primary, warning, status)
+}
+
+fn save_current_clipboard(state: &mut AppState) {
+    match read_clipboard_clip(
+        state.msg_hwnd,
+        state.registered,
+        now_unix_ms(),
+        &state.config.format_policy(),
+    ) {
+        Ok(Some((raw, privacy))) => {
+            state.worker.send(WorkerJob::Capture { raw, privacy });
+            state.popup.status_hint = Some("Saved current clipboard".to_string());
+        }
+        _ => {
+            state.popup.status_hint = Some("Clipboard is empty or excluded".to_string());
+        }
+    }
 }
 
 fn build_hotkeys_overview(state: &AppState) -> String {
@@ -1177,18 +1393,19 @@ fn build_hotkeys_overview(state: &AppState) -> String {
         state.active_hotkey.label
     ));
     lines.push(String::new());
+    lines.push("Registered Global Shortcuts & Buffers:".to_string());
+    if state.extra_hotkey_status.is_empty() {
+        lines.push("  (None set — configure in Settings → Shortcuts / Copy Buffers)".to_string());
+    } else {
+        for s in &state.extra_hotkey_status {
+            lines.push(format!("  {s}"));
+        }
+    }
+    lines.push(String::new());
     lines.push("Copy Buffers:".to_string());
     for (slot, buf) in state.copy_buffers.iter().enumerate() {
         let filled = if buf.is_some() { "filled" } else { "empty" };
         lines.push(format!("  Buffer {}: {filled}", slot + 1));
-    }
-    for s in &state.buffer_hotkey_status {
-        lines.push(format!("  {s}"));
-    }
-    if state.buffer_hotkey_status.is_empty() {
-        lines.push(
-            "  (No global buffer hotkeys set — use right-click or config.toml)".to_string(),
-        );
     }
     lines.push(String::new());
     lines.push("Popup Shortcuts:".to_string());
@@ -1328,7 +1545,7 @@ fn save_properties(state: &mut AppState, paste_after: bool) {
 fn sync_caret_timer(state: &AppState) {
     let active = state.popup.search_focused
         || state.popup.group_prompt.is_some()
-        || state.settings.editing_excluded
+        || state.settings.active_field.is_some()
         || state.storage.search_focused
         || state.props.editing_text;
     // SAFETY: Installs or clears timer on the owned message window.
@@ -1350,7 +1567,7 @@ fn reset_caret_blink(state: &mut AppState) {
     if state.popup.search_focused || state.popup.group_prompt.is_some() {
         state.popup.caret_visible = true;
     }
-    if state.settings.editing_excluded {
+    if state.settings.active_field.is_some() {
         state.settings.caret_visible = true;
     }
     if state.storage.search_focused {
@@ -1383,18 +1600,10 @@ fn held_modifiers() -> u32 {
 }
 
 fn update_live_hotkey_preview(state: &mut AppState) {
-    state.settings.hotkey_label = format_modifier_prefix(held_modifiers())
-        .unwrap_or_else(|| "Press shortcut (Esc to cancel)...".to_string());
+    let mods = held_modifiers() | if state.settings.recording_win { MOD_WIN } else { 0 };
+    state.settings.recording_live_label = format_modifier_prefix(mods)
+        .unwrap_or_else(|| "Press key...".to_string());
     state.settings.hotkey_error = None;
-}
-
-fn restore_hotkey_label(state: &mut AppState) {
-    state.settings.hotkey_label = state
-        .pending_hotkey
-        .as_ref()
-        .unwrap_or(&state.active_hotkey)
-        .label
-        .clone();
 }
 
 fn cursor_client_point(hwnd: HWND) -> (f32, f32) {
@@ -1660,6 +1869,8 @@ fn handle_worker_events(state: &mut AppState) {
                 deduplicated,
                 ephemeral_warning,
             } => {
+                state.config.stats_copies = state.config.stats_copies.saturating_add(1);
+                state.config.stats_trip_copies = state.config.stats_trip_copies.saturating_add(1);
                 if deduplicated {
                     state.index.touch_last_used(summary.id, summary.last_used_at_ms);
                 } else {
@@ -1871,6 +2082,8 @@ fn handle_worker_events(state: &mut AppState) {
                 target_hwnd,
                 formats,
             } => {
+                state.config.stats_pastes = state.config.stats_pastes.saturating_add(1);
+                state.config.stats_trip_pastes = state.config.stats_trip_pastes.saturating_add(1);
                 hide_popup(state);
                 let _ = write_clipboard_formats(state.msg_hwnd, state.registered, &formats);
                 send_paste_for_target(state, target_hwnd);
@@ -2670,9 +2883,9 @@ unsafe extern "system" fn msg_wnd_proc(
         }
         WM_HOTKEY => {
             let hk_id = wparam as i32;
-            if hk_id == HOTKEY_ID {
+            if matches!(hk_id, HOTKEY_ID | HOTKEY_ACTIVATE_2 | HOTKEY_ACTIVATE_3) {
                 with_app(|state| {
-                    if state.settings.recording_hotkey {
+                    if state.settings.is_recording() {
                         return;
                     }
                     // SAFETY: Pure visibility query on owned popup window.
@@ -2683,12 +2896,91 @@ unsafe extern "system" fn msg_wnd_proc(
                         show_popup(state, state.config.placement.into());
                     }
                 });
+            } else if hk_id == HOTKEY_TEXT_ONLY_PASTE {
+                with_app(|state| {
+                    if state.settings.is_recording() {
+                        return;
+                    }
+                    let target = WindowHandle::from_raw(unsafe { GetForegroundWindow() });
+                    if let Ok(Some((raw, _))) = read_clipboard_clip(
+                        state.msg_hwnd,
+                        state.registered,
+                        now_unix_ms(),
+                        &state.config.format_policy(),
+                    ) && let Some(uni) = raw
+                        .formats
+                        .into_iter()
+                        .find(|f| f.format.as_str() == FormatId::UNICODE_TEXT)
+                    {
+                        let plain = vec![(FormatId::new(FormatId::UNICODE_TEXT), uni.data)];
+                        let _ = write_clipboard_formats(state.msg_hwnd, state.registered, &plain);
+                        state.config.stats_pastes = state.config.stats_pastes.saturating_add(1);
+                        state.config.stats_trip_pastes =
+                            state.config.stats_trip_pastes.saturating_add(1);
+                        send_paste_for_target(state, target);
+                    }
+                });
+            } else if hk_id == HOTKEY_SAVE_CLIPBOARD {
+                with_app(|state| {
+                    if !state.settings.is_recording() {
+                        save_current_clipboard(state);
+                        invalidate(state.popup_hwnd);
+                    }
+                });
+            } else if hk_id == HOTKEY_COPY_AND_SAVE {
+                with_app(|state| {
+                    if state.settings.is_recording() {
+                        return;
+                    }
+                    if let Some(spec) = parse_key_combo("Ctrl+C") {
+                        let _ = send_key_combo(spec.modifiers, spec.vk);
+                    }
+                    unsafe {
+                        SetTimer(
+                            state.msg_hwnd.as_raw(),
+                            TIMER_COPY_AND_SAVE,
+                            COPY_AND_SAVE_DELAY_MS,
+                            None,
+                        );
+                    }
+                });
+            } else if (HOTKEY_LAST_TEN_BASE..HOTKEY_LAST_TEN_BASE + 10).contains(&hk_id) {
+                let pos = (hk_id - HOTKEY_LAST_TEN_BASE) as usize;
+                with_app(|state| {
+                    if state.settings.is_recording() {
+                        return;
+                    }
+                    let target = WindowHandle::from_raw(unsafe { GetForegroundWindow() });
+                    let group = if state.config.last_ten_use_active_group {
+                        state.popup.active_group
+                    } else {
+                        None
+                    };
+                    let hits = state.index.search_in_group("", group, 10);
+                    let Some(id) = hits.hits.get(pos).map(|h| h.id) else {
+                        return;
+                    };
+                    if state.config.last_ten_send_paste {
+                        state.worker.send(WorkerJob::PreparePaste {
+                            id,
+                            plain_text: false,
+                            transform: None,
+                            target_hwnd: target,
+                            update_order: state.config.last_ten_update_order,
+                        });
+                    } else {
+                        state.worker.send(WorkerJob::CopyOnly { id });
+                        if state.config.last_ten_update_order {
+                            state.worker.send(WorkerJob::TouchClips(vec![id]));
+                        }
+                    }
+                });
             } else if (HOTKEY_BUFFER_BASE..HOTKEY_BUFFER_BASE + 9).contains(&hk_id) {
                 let idx = (hk_id - HOTKEY_BUFFER_BASE) as usize;
                 let slot = idx / 3;
                 let op = idx % 3;
                 with_app(|state| {
-                    if state.settings.recording_hotkey {
+                    if state.settings.is_recording() {
                         return;
                     }
                     let fg = unsafe { GetForegroundWindow() };
@@ -2766,13 +3058,19 @@ unsafe extern "system" fn msg_wnd_proc(
                         }
                     }
                 });
+            } else if wparam == TIMER_COPY_AND_SAVE {
+                unsafe { KillTimer(hwnd, TIMER_COPY_AND_SAVE) };
+                with_app(|state| {
+                    save_current_clipboard(state);
+                    invalidate(state.popup_hwnd);
+                });
             } else if wparam == TIMER_CARET_BLINK {
                 with_app(|state| {
                     if state.popup.search_focused || state.popup.group_prompt.is_some() {
                         state.popup.caret_visible = !state.popup.caret_visible;
                         invalidate(state.popup_hwnd);
                     }
-                    if state.settings.editing_excluded {
+                    if state.settings.active_field.is_some() {
                         state.settings.caret_visible = !state.settings.caret_visible;
                         invalidate(state.settings_hwnd);
                     }
@@ -2847,21 +3145,7 @@ unsafe extern "system" fn msg_wnd_proc(
                 MENU_SETTINGS => open_settings(state),
                 MENU_PAUSE => state.paused = !state.paused,
                 MENU_SAVE_CURRENT => {
-                    match read_clipboard_clip(
-                        state.msg_hwnd,
-                        state.registered,
-                        now_unix_ms(),
-                        &state.config.format_policy(),
-                    ) {
-                        Ok(Some((raw, privacy))) => {
-                            state.worker.send(WorkerJob::Capture { raw, privacy });
-                            state.popup.status_hint = Some("Saved current clipboard".to_string());
-                        }
-                        _ => {
-                            state.popup.status_hint =
-                                Some("Clipboard is empty or excluded".to_string());
-                        }
-                    }
+                    save_current_clipboard(state);
                     invalidate(state.popup_hwnd);
                 }
                 MENU_THEME_SYSTEM => {
@@ -4325,7 +4609,9 @@ unsafe extern "system" fn settings_wnd_proc(
                 with_app(|state| {
                     let (w, h) = client_size(state.settings_hwnd);
                     cursor = match state.settings.hit_test(w, h, x, y) {
-                        Some(SettingsHit::ExcludedAppsInput) => IDC_IBEAM,
+                        Some(SettingsHit::IncludedAppsInput | SettingsHit::ExcludedAppsInput) => {
+                            IDC_IBEAM
+                        }
                         Some(_) => IDC_HAND,
                         None => IDC_ARROW,
                     };
@@ -4360,18 +4646,30 @@ unsafe extern "system" fn settings_wnd_proc(
             let (x, y) = lparam_point(lparam);
             with_app(|state| {
                 let (w, h) = client_size(state.settings_hwnd);
-                let was_recording = state.settings.recording_hotkey;
-                state.settings.editing_excluded = false;
+                let prev_recording = state.settings.recording_slot;
+                state.settings.active_field = None;
                 state.settings.caret_visible = false;
                 let clicked = state.settings.hit_test(w, h, x, y);
-                if was_recording && clicked != Some(SettingsHit::HotkeyButton) {
+                let keep_recording = match (prev_recording, clicked) {
+                    (Some(s), Some(SettingsHit::HotkeySlot(c) | SettingsHit::HotkeyWin(c))) => {
+                        s == c
+                    }
+                    _ => false,
+                };
+                if prev_recording.is_some() && !keep_recording {
                     stop_hotkey_recording(state);
-                    restore_hotkey_label(state);
                 }
                 if let Some(hit) = clicked {
                     match hit {
-                        SettingsHit::HotkeyButton => {
-                            start_hotkey_recording(state);
+                        SettingsHit::Tab(tab) => {
+                            state.settings.active_tab = tab;
+                            state.settings.hotkey_error = None;
+                        }
+                        SettingsHit::HotkeySlot(slot) => {
+                            start_hotkey_recording(state, slot, None);
+                        }
+                        SettingsHit::HotkeyWin(slot) => {
+                            toggle_slot_win_modifier(state, slot);
                         }
                         SettingsHit::Theme(mode) => {
                             state.settings.theme = mode;
@@ -4393,15 +4691,31 @@ unsafe extern "system" fn settings_wnd_proc(
                             state.settings.update_order_on_paste =
                                 !state.settings.update_order_on_paste;
                         }
+                        SettingsHit::ToggleLastTenSendPaste => {
+                            state.settings.last_ten_send_paste =
+                                !state.settings.last_ten_send_paste;
+                        }
+                        SettingsHit::ToggleLastTenUpdateOrder => {
+                            state.settings.last_ten_update_order =
+                                !state.settings.last_ten_update_order;
+                        }
+                        SettingsHit::ToggleLastTenUseGroup => {
+                            state.settings.last_ten_use_active_group =
+                                !state.settings.last_ten_use_active_group;
+                        }
                         SettingsHit::CycleMaxClips => state.settings.cycle_max_clips(),
                         SettingsHit::CycleMaxBytes => state.settings.cycle_max_bytes(),
+                        SettingsHit::CycleMaxAge => state.settings.cycle_max_age(),
+                        SettingsHit::IncludedAppsInput => {
+                            state.settings.active_field = Some(SettingsField::IncludedApps);
+                            reset_caret_blink(state);
+                        }
                         SettingsHit::ExcludedAppsInput => {
-                            state.settings.editing_excluded = true;
+                            state.settings.active_field = Some(SettingsField::ExcludedApps);
                             reset_caret_blink(state);
                         }
                         SettingsHit::Cancel => {
                             stop_hotkey_recording(state);
-                            state.pending_hotkey = None;
                             state.settings.hovered = None;
                             unsafe { ShowWindow(hwnd, SW_HIDE) };
                         }
@@ -4417,24 +4731,29 @@ unsafe extern "system" fn settings_wnd_proc(
             let vk = wparam as u16;
             let mut handled = false;
             with_app(|state| {
-                if state.settings.recording_hotkey {
+                if let Some(slot) = state.settings.recording_slot {
                     handled = true;
                     if vk == VK_ESCAPE {
                         stop_hotkey_recording(state);
-                        restore_hotkey_label(state);
                         invalidate(state.settings_hwnd);
                         return;
                     }
-                    let mods = held_modifiers();
+                    let held = held_modifiers();
+                    if (vk == VK_DELETE || vk == VK_BACK)
+                        && held == 0
+                        && slot != HotkeySlot::PrimaryActivate
+                    {
+                        state.settings.set_slot_value(slot, String::new());
+                        state.settings.hotkey_error = None;
+                        stop_hotkey_recording(state);
+                        invalidate(state.settings_hwnd);
+                        return;
+                    }
+                    let mods = held | if state.settings.recording_win { MOD_WIN } else { 0 };
                     if let Some(label) = format_hotkey(mods, vk) {
                         let is_fn_key = (0x70..=0x7B).contains(&vk);
                         if mods != 0 || is_fn_key {
-                            state.pending_hotkey = Some(HotkeySpec {
-                                modifiers: mods,
-                                vk,
-                                label: label.clone(),
-                            });
-                            state.settings.hotkey_label = label;
+                            state.settings.set_slot_value(slot, label);
                             state.settings.hotkey_error = None;
                             stop_hotkey_recording(state);
                         } else {
@@ -4445,15 +4764,23 @@ unsafe extern "system" fn settings_wnd_proc(
                         update_live_hotkey_preview(state);
                     }
                     invalidate(state.settings_hwnd);
-                } else if msg == WM_KEYDOWN && state.settings.editing_excluded && vk == VK_BACK {
-                    handled = true;
-                    state.settings.excluded_apps.pop();
-                    reset_caret_blink(state);
-                    invalidate(state.settings_hwnd);
+                } else if msg == WM_KEYDOWN && vk == VK_BACK {
+                    if let Some(field) = state.settings.active_field {
+                        handled = true;
+                        match field {
+                            SettingsField::IncludedApps => {
+                                state.settings.included_apps.pop();
+                            }
+                            SettingsField::ExcludedApps => {
+                                state.settings.excluded_apps.pop();
+                            }
+                        }
+                        reset_caret_blink(state);
+                        invalidate(state.settings_hwnd);
+                    }
                 } else if msg == WM_KEYDOWN && vk == VK_ESCAPE {
                     handled = true;
-                    state.pending_hotkey = None;
-                    state.settings.editing_excluded = false;
+                    state.settings.active_field = None;
                     state.settings.hovered = None;
                     sync_caret_timer(state);
                     unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -4468,7 +4795,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_KEYUP | WM_SYSKEYUP => {
             let mut handled = false;
             with_app(|state| {
-                if state.settings.recording_hotkey {
+                if state.settings.is_recording() {
                     handled = true;
                     update_live_hotkey_preview(state);
                     invalidate(state.settings_hwnd);
@@ -4486,8 +4813,13 @@ unsafe extern "system" fn settings_wnd_proc(
                 && !ch.is_control()
             {
                 with_app(|state| {
-                    if state.settings.editing_excluded && !state.settings.recording_hotkey {
-                        state.settings.excluded_apps.push(ch);
+                    if !state.settings.is_recording()
+                        && let Some(field) = state.settings.active_field
+                    {
+                        match field {
+                            SettingsField::IncludedApps => state.settings.included_apps.push(ch),
+                            SettingsField::ExcludedApps => state.settings.excluded_apps.push(ch),
+                        }
                         reset_caret_blink(state);
                         invalidate(state.settings_hwnd);
                     }
@@ -4498,8 +4830,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_CLOSE => {
             with_app(|state| {
                 stop_hotkey_recording(state);
-                state.pending_hotkey = None;
-                state.settings.editing_excluded = false;
+                state.settings.active_field = None;
                 state.settings.hovered = None;
                 sync_caret_timer(state);
             });

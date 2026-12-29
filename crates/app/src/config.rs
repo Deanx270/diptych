@@ -114,9 +114,18 @@ pub struct AppConfig {
     pub keep_rtf_when_html_present: bool,
     pub external_blob_threshold_bytes: u64,
     pub zstd_threshold_bytes: u64,
+    pub included_apps: Vec<String>,
     pub excluded_apps: Vec<String>,
     pub custom_format_allowlist: Vec<String>,
     pub per_app_paste: HashMap<String, String>,
+    pub activate_hotkeys_extra: Vec<String>,
+    pub text_only_paste_hotkey: Option<String>,
+    pub save_clipboard_hotkey: Option<String>,
+    pub copy_and_save_hotkey: Option<String>,
+    pub last_ten_hotkeys: Vec<String>,
+    pub last_ten_send_paste: bool,
+    pub last_ten_update_order: bool,
+    pub last_ten_use_active_group: bool,
     pub copy_buffers: [CopyBufferConfig; 3],
     pub groups_bar_open: Option<bool>,
     pub ignore_debounce_ms: u64,
@@ -124,6 +133,12 @@ pub struct AppConfig {
     pub lines_per_clip: u8,
     pub sort_ascending: bool,
     pub show_pasted_indicator: bool,
+    pub popup_font_family: Option<String>,
+    pub popup_font_size: Option<f32>,
+    pub stats_copies: u64,
+    pub stats_pastes: u64,
+    pub stats_trip_copies: u64,
+    pub stats_trip_pastes: u64,
 }
 
 impl Default for AppConfig {
@@ -149,9 +164,18 @@ impl Default for AppConfig {
             keep_rtf_when_html_present: true,
             external_blob_threshold_bytes: DEFAULT_EXTERNAL_BLOB_THRESHOLD_BYTES,
             zstd_threshold_bytes: DEFAULT_ZSTD_THRESHOLD_BYTES,
+            included_apps: Vec::new(),
             excluded_apps: Vec::new(),
             custom_format_allowlist: Vec::new(),
             per_app_paste: HashMap::new(),
+            activate_hotkeys_extra: Vec::new(),
+            text_only_paste_hotkey: None,
+            save_clipboard_hotkey: None,
+            copy_and_save_hotkey: None,
+            last_ten_hotkeys: Vec::new(),
+            last_ten_send_paste: true,
+            last_ten_update_order: false,
+            last_ten_use_active_group: false,
             copy_buffers: Default::default(),
             groups_bar_open: None,
             ignore_debounce_ms: 0,
@@ -159,6 +183,12 @@ impl Default for AppConfig {
             lines_per_clip: 2,
             sort_ascending: false,
             show_pasted_indicator: false,
+            popup_font_family: None,
+            popup_font_size: None,
+            stats_copies: 0,
+            stats_pastes: 0,
+            stats_trip_copies: 0,
+            stats_trip_pastes: 0,
         }
     }
 }
@@ -238,10 +268,29 @@ impl AppConfig {
             keep_rtf_when_html_present: self.keep_rtf_when_html_present,
             external_blob_threshold_bytes: self.external_blob_threshold_bytes,
             zstd_threshold_bytes: self.zstd_threshold_bytes,
+            included_apps: self.included_apps.clone(),
             excluded_apps: self.excluded_apps.clone(),
             custom_format_allowlist: self.custom_format_allowlist.clone(),
             ..FormatPolicy::default()
         }
+    }
+
+    #[must_use]
+    pub fn last_ten_slot(&self, slot: usize) -> Option<&str> {
+        self.last_ten_hotkeys
+            .get(slot)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    #[must_use]
+    pub fn extra_activate_slot(&self, slot: usize) -> Option<&str> {
+        self.activate_hotkeys_extra
+            .get(slot)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     #[must_use]
@@ -320,8 +369,36 @@ mod tests {
     fn legacy_toml_without_copy_buffers_defaults_cleanly() {
         let cfg: AppConfig = toml::from_str("hotkey = \"Ctrl+/\"\n").unwrap();
         assert_eq!(cfg.hotkey, "Ctrl+/");
+        assert!(cfg.last_ten_send_paste);
+        assert!(!cfg.last_ten_update_order);
+        assert!(!cfg.last_ten_use_active_group);
+        assert!(cfg.last_ten_slot(0).is_none());
         assert!(cfg.copy_buffers.iter().all(|b| b.copy_hotkey.is_none()
             && b.paste_hotkey.is_none()
             && b.cut_hotkey.is_none()));
+    }
+
+    #[test]
+    fn last_ten_and_extra_hotkeys_round_trip_in_toml() {
+        let cfg = AppConfig {
+            last_ten_hotkeys: vec![
+                "Ctrl+F1".to_string(),
+                String::new(),
+                "Ctrl+Win+F3".to_string(),
+            ],
+            activate_hotkeys_extra: vec!["Alt+\\".to_string(), String::new()],
+            text_only_paste_hotkey: Some("Ctrl+Shift+V".to_string()),
+            included_apps: vec!["*".to_string()],
+            ..AppConfig::default()
+        };
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed.last_ten_slot(0), Some("Ctrl+F1"));
+        assert_eq!(parsed.last_ten_slot(1), None);
+        assert_eq!(parsed.last_ten_slot(2), Some("Ctrl+Win+F3"));
+        assert_eq!(parsed.last_ten_slot(9), None);
+        assert_eq!(parsed.extra_activate_slot(0), Some("Alt+\\"));
+        assert_eq!(parsed.extra_activate_slot(1), None);
+        assert_eq!(parsed.text_only_paste_hotkey.as_deref(), Some("Ctrl+Shift+V"));
     }
 }
