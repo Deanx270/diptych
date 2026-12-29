@@ -9,15 +9,19 @@ use std::ptr;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use diptych_core::{ClipId, ClipSummary, SearchIndex, SearchMode, UndoQueue, format_bytes};
+use diptych_core::{
+    ClipId, ClipSummary, FormatId, GroupId, PrivacyFlags, RawClip, RawFormat, SearchIndex,
+    SearchMode, TextTransform, UndoQueue, format_bytes,
+};
 use diptych_platform_win32::{
     HotkeySpec, OleGuard, PopupAnchorMode, RegisteredFormats, SingleInstanceGuard, TrayIcon,
-    WindowHandle, add_clipboard_listener, clamp_window_to_monitor, drag_threshold,
-    flush_ole_clipboard, format_hotkey, format_modifier_prefix, is_system_dark_mode,
-    parse_global_hotkey, parse_key_combo, position_popup_with_previous, process_name_for_hwnd,
-    read_clipboard_clip, register_global_hotkey, remove_clipboard_listener,
-    resolve_write_format_id, restore_foreground, send_ctrl_v, send_key_combo, set_autostart,
-    start_ole_drag, to_wide_null, unregister_global_hotkey, write_clipboard_formats,
+    WindowHandle, accept_file_drops, add_clipboard_listener, build_hdrop_bytes,
+    clamp_window_to_monitor, drag_threshold, extract_dropped_files, flush_ole_clipboard,
+    format_hotkey, format_modifier_prefix, is_system_dark_mode, parse_global_hotkey,
+    parse_key_combo, position_popup_with_previous, process_name_for_hwnd, read_clipboard_clip,
+    register_global_hotkey, remove_clipboard_listener, resolve_write_format_id, restore_foreground,
+    send_ctrl_v, send_key_combo, set_autostart, start_ole_drag, to_wide_null,
+    unregister_global_hotkey, write_clipboard_formats,
 };
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
@@ -48,16 +52,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HTCAPTION, HTCLIENT,
     HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDI_APPLICATION, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TrackPopupMenu, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    IDI_APPLICATION, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_DROPFILES, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
 
 use crate::config::{AppConfig, format_excluded_apps, parse_excluded_apps};
@@ -91,6 +96,69 @@ const MENU_BACKUP_DB: usize = 1011;
 const MENU_COMPACT_DB: usize = 1012;
 const MENU_SETTINGS: usize = 1009;
 const MENU_QUIT: usize = 1008;
+
+const ROW_MENU_PASTE: usize = 2001;
+const ROW_MENU_PASTE_PLAIN: usize = 2002;
+const ROW_MENU_COPY: usize = 2003;
+const ROW_MENU_PIN: usize = 2004;
+const ROW_MENU_COMPARE: usize = 2005;
+const ROW_MENU_PROPERTIES: usize = 2006;
+const ROW_MENU_EXPORT: usize = 2007;
+const ROW_MENU_DELETE: usize = 2008;
+const ROW_MENU_VIEW_GROUPS: usize = 2010;
+const ROW_MENU_NEW_GROUP_SEL: usize = 2011;
+const ROW_MENU_NEW_GROUP_EMPTY: usize = 2012;
+const ROW_MENU_REMOVE_GROUP: usize = 2013;
+const ROW_MENU_TOGGLE_PREVIEW: usize = 2014;
+const ROW_MENU_STORAGE: usize = 2015;
+const ROW_MENU_SETTINGS: usize = 2016;
+const ROW_MENU_TRANSFORM_BASE: usize = 2100;
+const ROW_MENU_GROUP_BASE: usize = 2200;
+
+const MENU_TRANSFORMS: [(&str, TextTransform); 13] = [
+    ("UPPER CASE", TextTransform::UpperCase),
+    ("lower case", TextTransform::LowerCase),
+    ("Title Case", TextTransform::Capitalize),
+    ("Sentence case", TextTransform::SentenceCase),
+    ("Invert Case", TextTransform::InvertCase),
+    ("camelCase", TextTransform::CamelCase),
+    ("Trim Whitespace", TextTransform::TrimWhitespace),
+    ("Remove Line Feeds", TextTransform::RemoveLineFeeds),
+    ("Paste + 1 Line Feed", TextTransform::AppendOneLineFeed),
+    ("Paste + 2 Line Feeds", TextTransform::AppendTwoLineFeeds),
+    ("Slugify", TextTransform::Slugify),
+    ("ASCII Only", TextTransform::AsciiOnly),
+    ("POSIX Paths", TextTransform::PosixifyPaths),
+];
+
+struct RowMenuSnapshot {
+    ids: Vec<ClipId>,
+    primary_id: Option<ClipId>,
+    pinned: bool,
+    current_group: Option<GroupId>,
+    groups: Vec<PopupGroup>,
+    groups_open: bool,
+    preview_open: bool,
+}
+
+enum RowMenuAction {
+    Paste,
+    PastePlain,
+    SpecialPaste(TextTransform),
+    CopyOnly,
+    TogglePin,
+    ToggleGroupsBar,
+    NewGroupFromSelection,
+    NewEmptyGroup,
+    SetGroup(Option<GroupId>),
+    Compare,
+    Properties,
+    Export,
+    Delete,
+    TogglePreview,
+    OpenStorage,
+    OpenSettings,
+}
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
@@ -141,6 +209,7 @@ struct AppState {
     compare: CompareState,
     pending_row_drag: Option<PendingRowDrag>,
     in_drag: bool,
+    in_menu: bool,
     undo: UndoQueue,
     worker: WorkerHandle,
     tray: Option<TrayIcon>,
@@ -289,6 +358,7 @@ fn main() {
         POPUP_HEIGHT as i32,
         WindowHandle::NULL,
     );
+    accept_file_drops(popup_hwnd);
     let storage_hwnd = create_window(
         0,
         &storage_class,
@@ -406,6 +476,7 @@ fn main() {
             compare: CompareState::default(),
             pending_row_drag: None,
             in_drag: false,
+            in_menu: false,
             undo: UndoQueue::new(UNDO_GRACE_MS),
             worker,
             tray,
@@ -1609,6 +1680,318 @@ fn handle_worker_events(state: &mut AppState) {
     }
 }
 
+fn track_row_context_menu(
+    hwnd: HWND,
+    snap: &RowMenuSnapshot,
+) -> Option<RowMenuAction> {
+    // SAFETY: Standard Win32 menu construction; attached submenus are freed with `menu`.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        let add = |target, id: usize, text: &str, flags: u32| {
+            let wide = to_wide_null(text);
+            AppendMenuW(target, flags, id, wide.as_ptr());
+        };
+        let add_sub = |parent, sub, text: &str| {
+            let wide = to_wide_null(text);
+            AppendMenuW(parent, MF_POPUP, sub as usize, wide.as_ptr());
+        };
+
+        let count = snap.ids.len();
+        if count > 0 {
+            let single = count == 1;
+            let paste_label = if single {
+                "Paste\tEnter".to_string()
+            } else {
+                format!("Paste {count} Selected (Joined)\tEnter")
+            };
+            add(menu, ROW_MENU_PASTE, &paste_label, MF_STRING);
+            add(
+                menu,
+                ROW_MENU_PASTE_PLAIN,
+                "Paste Plain Text\tShift+Enter",
+                MF_STRING | if single { 0 } else { MF_GRAYED },
+            );
+
+            let special = CreatePopupMenu();
+            if !special.is_null() {
+                for (idx, (label, _)) in MENU_TRANSFORMS.iter().enumerate() {
+                    add(
+                        special,
+                        ROW_MENU_TRANSFORM_BASE + idx,
+                        label,
+                        MF_STRING | if single { 0 } else { MF_GRAYED },
+                    );
+                }
+                add_sub(menu, special, "Special Paste");
+            }
+            add(
+                menu,
+                ROW_MENU_COPY,
+                "Copy to Clipboard\tCtrl+C",
+                MF_STRING | if single { 0 } else { MF_GRAYED },
+            );
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            add(
+                menu,
+                ROW_MENU_PIN,
+                if snap.pinned {
+                    "Unpin\tCtrl+P"
+                } else {
+                    "Pin to Top\tCtrl+P"
+                },
+                MF_STRING
+                    | if !single {
+                        MF_GRAYED
+                    } else if snap.pinned {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
+            );
+
+            let groups = CreatePopupMenu();
+            if !groups.is_null() {
+                add(
+                    groups,
+                    ROW_MENU_VIEW_GROUPS,
+                    "View Groups\tCtrl+G",
+                    MF_STRING
+                        | if snap.groups_open {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        },
+                );
+                add(
+                    groups,
+                    ROW_MENU_NEW_GROUP_SEL,
+                    "New Group from Selection...\tF7",
+                    MF_STRING | if single { 0 } else { MF_GRAYED },
+                );
+                if single && !snap.groups.is_empty() {
+                    AppendMenuW(groups, MF_SEPARATOR, 0, ptr::null());
+                    if snap.current_group.is_some() {
+                        add(groups, ROW_MENU_REMOVE_GROUP, "Remove from Group", MF_STRING);
+                    }
+                    for (idx, g) in snap.groups.iter().enumerate() {
+                        let checked = if snap.current_group == Some(g.id) {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        };
+                        add(
+                            groups,
+                            ROW_MENU_GROUP_BASE + idx,
+                            &format!("Move to: {}", g.name),
+                            MF_STRING | checked,
+                        );
+                    }
+                }
+                add_sub(menu, groups, "Groups");
+            }
+
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            add(
+                menu,
+                ROW_MENU_COMPARE,
+                "Compare Selected\tAlt+D",
+                MF_STRING | if count >= 2 { 0 } else { MF_GRAYED },
+            );
+            add(
+                menu,
+                ROW_MENU_PROPERTIES,
+                "Properties / Edit...\tAlt+Enter",
+                MF_STRING | if single { 0 } else { MF_GRAYED },
+            );
+            add(
+                menu,
+                ROW_MENU_EXPORT,
+                "Export to Downloads\tCtrl+S",
+                MF_STRING | if single { 0 } else { MF_GRAYED },
+            );
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            let del_label = if single {
+                "Delete\tDel".to_string()
+            } else {
+                format!("Delete {count} Selected\tDel")
+            };
+            add(menu, ROW_MENU_DELETE, &del_label, MF_STRING);
+        } else {
+            add(
+                menu,
+                ROW_MENU_VIEW_GROUPS,
+                "Show Groups\tCtrl+G",
+                MF_STRING
+                    | if snap.groups_open {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
+            );
+            add(
+                menu,
+                ROW_MENU_NEW_GROUP_EMPTY,
+                "New Empty Group...\tCtrl+F7",
+                MF_STRING,
+            );
+            add(
+                menu,
+                ROW_MENU_TOGGLE_PREVIEW,
+                if snap.preview_open {
+                    "Hide Preview\tF3"
+                } else {
+                    "Show Preview\tF3"
+                },
+                MF_STRING,
+            );
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            add(menu, ROW_MENU_STORAGE, "Storage Manager...", MF_STRING);
+            add(menu, ROW_MENU_SETTINGS, "Settings...", MF_STRING);
+        }
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        ) as usize;
+        DestroyMenu(menu);
+
+        match cmd {
+            0 => None,
+            ROW_MENU_PASTE => Some(RowMenuAction::Paste),
+            ROW_MENU_PASTE_PLAIN => Some(RowMenuAction::PastePlain),
+            ROW_MENU_COPY => Some(RowMenuAction::CopyOnly),
+            ROW_MENU_PIN => Some(RowMenuAction::TogglePin),
+            ROW_MENU_VIEW_GROUPS => Some(RowMenuAction::ToggleGroupsBar),
+            ROW_MENU_NEW_GROUP_SEL => Some(RowMenuAction::NewGroupFromSelection),
+            ROW_MENU_NEW_GROUP_EMPTY => Some(RowMenuAction::NewEmptyGroup),
+            ROW_MENU_REMOVE_GROUP => Some(RowMenuAction::SetGroup(None)),
+            ROW_MENU_COMPARE => Some(RowMenuAction::Compare),
+            ROW_MENU_PROPERTIES => Some(RowMenuAction::Properties),
+            ROW_MENU_EXPORT => Some(RowMenuAction::Export),
+            ROW_MENU_DELETE => Some(RowMenuAction::Delete),
+            ROW_MENU_TOGGLE_PREVIEW => Some(RowMenuAction::TogglePreview),
+            ROW_MENU_STORAGE => Some(RowMenuAction::OpenStorage),
+            ROW_MENU_SETTINGS => Some(RowMenuAction::OpenSettings),
+            id if (ROW_MENU_TRANSFORM_BASE..ROW_MENU_TRANSFORM_BASE + MENU_TRANSFORMS.len())
+                .contains(&id) =>
+            {
+                let (_, transform) = MENU_TRANSFORMS[id - ROW_MENU_TRANSFORM_BASE];
+                Some(RowMenuAction::SpecialPaste(transform))
+            }
+            id if (ROW_MENU_GROUP_BASE..ROW_MENU_GROUP_BASE + snap.groups.len()).contains(&id) => {
+                Some(RowMenuAction::SetGroup(Some(
+                    snap.groups[id - ROW_MENU_GROUP_BASE].id,
+                )))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn execute_row_menu_action(state: &mut AppState, action: RowMenuAction, snap: &RowMenuSnapshot) {
+    match action {
+        RowMenuAction::Paste => {
+            if snap.ids.len() >= 2 {
+                state.worker.send(WorkerJob::PrepareMultiPaste {
+                    ids: snap.ids.clone(),
+                    separator: state.config.resolved_multi_paste_separator(),
+                    target_hwnd: state.last_foreground,
+                    update_order: state.config.update_order_on_paste,
+                });
+            } else if let Some(id) = snap.primary_id {
+                state.worker.send(WorkerJob::PreparePaste {
+                    id,
+                    plain_text: false,
+                    transform: None,
+                    target_hwnd: state.last_foreground,
+                    update_order: state.config.update_order_on_paste,
+                });
+            }
+        }
+        RowMenuAction::PastePlain => {
+            if let Some(id) = snap.primary_id {
+                state.worker.send(WorkerJob::PreparePaste {
+                    id,
+                    plain_text: true,
+                    transform: None,
+                    target_hwnd: state.last_foreground,
+                    update_order: state.config.update_order_on_paste,
+                });
+            }
+        }
+        RowMenuAction::SpecialPaste(transform) => {
+            if let Some(id) = snap.primary_id {
+                state.worker.send(WorkerJob::PreparePaste {
+                    id,
+                    plain_text: true,
+                    transform: Some(transform),
+                    target_hwnd: state.last_foreground,
+                    update_order: state.config.update_order_on_paste,
+                });
+            }
+        }
+        RowMenuAction::CopyOnly => {
+            if let Some(id) = snap.primary_id {
+                state.worker.send(WorkerJob::CopyOnly { id });
+            }
+        }
+        RowMenuAction::TogglePin => toggle_selected_pin(state),
+        RowMenuAction::ToggleGroupsBar => {
+            state.popup.groups_open = !state.popup.groups_open;
+            state.popup.move_picker_open = false;
+            state.popup.group_prompt = None;
+            let (w, h) = client_size(state.popup_hwnd);
+            state.popup.clamp_selection(w, h);
+            queue_visible_popup_thumbs(state);
+            invalidate(state.popup_hwnd);
+        }
+        RowMenuAction::NewGroupFromSelection => open_group_prompt(state, snap.primary_id),
+        RowMenuAction::NewEmptyGroup => open_group_prompt(state, None),
+        RowMenuAction::SetGroup(gid) => {
+            if let Some(cid) = snap.primary_id {
+                state.worker.send(WorkerJob::SetClipGroup {
+                    id: cid,
+                    group_id: gid,
+                });
+                let msg = match gid.and_then(|id| state.popup.group_name(id)) {
+                    Some(name) => format!("Moved to {name}"),
+                    None => "Removed from group".to_string(),
+                };
+                state.popup.status_hint = Some(msg);
+                invalidate(state.popup_hwnd);
+            }
+        }
+        RowMenuAction::Compare => {
+            if snap.ids.len() >= 2 {
+                state.worker.send(WorkerJob::LoadCompare {
+                    left: snap.ids[0],
+                    right: snap.ids[1],
+                });
+            }
+        }
+        RowMenuAction::Properties => open_properties_for_selected(state),
+        RowMenuAction::Export => {
+            if let Some(id) = snap.primary_id {
+                state.worker.send(WorkerJob::ExportClip(id));
+            }
+        }
+        RowMenuAction::Delete => delete_selected_popup_clip(state),
+        RowMenuAction::TogglePreview => toggle_preview_pane(state),
+        RowMenuAction::OpenStorage => show_storage(state),
+        RowMenuAction::OpenSettings => open_settings(state),
+    }
+}
+
 fn show_tray_menu(state: &mut AppState) {
     // SAFETY: Standard Win32 popup menu construction and cleanup.
     unsafe {
@@ -1927,7 +2310,7 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_ACTIVATE => {
             if (wparam & 0xffff) == WA_INACTIVE as usize {
                 with_app(|state| {
-                    if !state.popup.always_on_top && !state.in_drag {
+                    if !state.popup.always_on_top && !state.in_drag && !state.in_menu {
                         hide_popup(state);
                     }
                 });
@@ -2659,6 +3042,89 @@ unsafe extern "system" fn popup_wnd_proc(
                         update_order: state.config.update_order_on_paste,
                     });
                 }
+            });
+            0
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = lparam_point(lparam);
+            let mut snap: Option<RowMenuSnapshot> = None;
+            with_app(|state| {
+                let (w, h) = client_size(state.popup_hwnd);
+                let hit = state.popup.hit_test(w, h, x, y);
+                if let Some(PopupHit::Row(idx)) = hit {
+                    let row_id = state.popup.rows.get(idx).map(|r| r.id);
+                    if let Some(id) = row_id
+                        && !state.popup.selected_ids().contains(&id)
+                    {
+                        state.popup.clear_multi_select();
+                        state.popup.selected = idx;
+                        state.popup.selection_anchor = Some(idx);
+                        request_selected_preview(state);
+                        invalidate(state.popup_hwnd);
+                    }
+                    let primary = state.popup.selected_row();
+                    snap = Some(RowMenuSnapshot {
+                        ids: state.popup.selected_ids(),
+                        primary_id: primary.map(|r| r.id),
+                        pinned: primary.is_some_and(|r| r.pinned),
+                        current_group: primary.and_then(|r| r.group_id),
+                        groups: state.popup.groups.clone(),
+                        groups_open: state.popup.groups_open,
+                        preview_open: state.popup.preview_open,
+                    });
+                } else {
+                    snap = Some(RowMenuSnapshot {
+                        ids: Vec::new(),
+                        primary_id: None,
+                        pinned: false,
+                        current_group: None,
+                        groups: Vec::new(),
+                        groups_open: state.popup.groups_open,
+                        preview_open: state.popup.preview_open,
+                    });
+                }
+                state.in_menu = true;
+            });
+            if let Some(snapshot) = snap {
+                // Run TrackPopupMenu outside `with_app` so nested messages never re-borrow `APP`.
+                let action = track_row_context_menu(hwnd, &snapshot);
+                with_app(|state| {
+                    state.in_menu = false;
+                    if let Some(act) = action {
+                        execute_row_menu_action(state, act, &snapshot);
+                    }
+                });
+            }
+            0
+        }
+        WM_DROPFILES => {
+            let paths = extract_dropped_files(wparam as *mut core::ffi::c_void);
+            with_app(|state| {
+                if state.in_drag || paths.is_empty() {
+                    return;
+                }
+                let hdrop = build_hdrop_bytes(&paths);
+                if hdrop.is_empty() {
+                    return;
+                }
+                let raw = RawClip {
+                    formats: vec![RawFormat {
+                        format: FormatId::new(FormatId::HDROP),
+                        data: hdrop,
+                    }],
+                    source_app: Some("Drag & Drop".to_string()),
+                    captured_at_ms: now_unix_ms(),
+                };
+                state.worker.send(WorkerJob::Capture {
+                    raw,
+                    privacy: PrivacyFlags::default(),
+                });
+                state.popup.status_hint = Some(if paths.len() == 1 {
+                    "Added 1 file".to_string()
+                } else {
+                    format!("Added {} files", paths.len())
+                });
+                invalidate(state.popup_hwnd);
             });
             0
         }
