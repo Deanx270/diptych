@@ -83,6 +83,7 @@ pub enum StorageSort {
 pub struct StorageQuery {
     pub kind: Option<ClipKind>,
     pub min_size_bytes: Option<u64>,
+    pub text_filter: Option<String>,
     pub created_after_ms: Option<i64>,
     pub created_before_ms: Option<i64>,
     pub sort: StorageSort,
@@ -326,6 +327,16 @@ impl ClipStore {
             sql.push_str(" AND total_size >= ?");
             args.push(Box::new(min_bytes as i64));
         }
+        if let Some(raw_text) = query.text_filter.as_deref()
+            && !raw_text.trim().is_empty()
+        {
+            let pattern = format!("%{}%", escape_like(raw_text.trim()));
+            sql.push_str(
+                " AND (preview LIKE ? ESCAPE '\\' OR COALESCE(source_app, '') LIKE ? ESCAPE '\\')",
+            );
+            args.push(Box::new(pattern.clone()));
+            args.push(Box::new(pattern));
+        }
         if let Some(after) = query.created_after_ms {
             sql.push_str(" AND created_at >= ?");
             args.push(Box::new(after));
@@ -527,6 +538,110 @@ impl ClipStore {
             params![group_id.map(|g| g.0), clip_id.0],
         )?;
         Ok(updated > 0)
+    }
+
+    pub fn update_clip_text(
+        &mut self,
+        clip_id: ClipId,
+        new_text: &str,
+    ) -> Result<ClipSummary, StoreError> {
+        let mut raw_utf16: Vec<u8> = new_text
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        raw_utf16.extend_from_slice(&[0, 0]);
+        let raw_len = raw_utf16.len() as u64;
+        let allow_zstd = raw_len >= self.options.zstd_threshold_bytes;
+        let (stored_bytes, codec) = if allow_zstd {
+            encode_if_smaller(&raw_utf16)
+        } else {
+            (raw_utf16.clone(), StoredCodec::Raw)
+        };
+        let blob_hash = hash_bytes(&stored_bytes);
+        let stored_len = stored_bytes.len() as u64;
+        let ext_path = if stored_len > self.options.external_blob_threshold_bytes {
+            Some(self.blobs.write_bytes(blob_hash, &stored_bytes, codec)?)
+        } else {
+            None
+        };
+        let preview = make_preview(new_text, PREVIEW_MAX_CHARS);
+        let fts_text = truncate_utf8(new_text, MAX_FTS_TEXT_BYTES).to_string();
+
+        let tx = self.conn.transaction()?;
+        let old_preview: Option<String> = tx
+            .query_row("SELECT preview FROM clips WHERE id = ?1", [clip_id.0], |r| r.get(0))
+            .optional()?;
+        let Some(old_preview) = old_preview else {
+            return Err(StoreError::InvalidData(format!("clip {} not found", clip_id.0)));
+        };
+
+        let existing_blob: Option<i64> = tx
+            .query_row("SELECT id FROM blobs WHERE hash = ?1", [blob_hash.as_bytes().as_slice()], |r| r.get(0))
+            .optional()?;
+        let blob_id = match existing_blob {
+            Some(id) => id,
+            None => {
+                let inline = if ext_path.is_none() {
+                    Some(stored_bytes.as_slice())
+                } else {
+                    None
+                };
+                tx.execute(
+                    "INSERT INTO blobs (hash, size, codec, data, path) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        blob_hash.as_bytes().as_slice(),
+                        stored_len as i64,
+                        codec as i64,
+                        inline,
+                        ext_path.as_deref()
+                    ],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+
+        tx.execute(
+            "INSERT INTO clip_formats (clip_id, format, blob_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT(clip_id, format) DO UPDATE SET blob_id = excluded.blob_id",
+            params![clip_id.0, FormatId::UNICODE_TEXT, blob_id],
+        )?;
+
+        let (total_size, raw_size): (i64, i64) = tx.query_row(
+            "SELECT COALESCE(SUM(b.size), 0), COALESCE(SUM(b.size), 0)
+             FROM clip_formats cf JOIN blobs b ON b.id = cf.blob_id WHERE cf.clip_id = ?1",
+            [clip_id.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let updated_raw = raw_size.max(raw_len as i64);
+        tx.execute(
+            "UPDATE clips SET preview = ?1, total_size = ?2, raw_size = ?3 WHERE id = ?4",
+            params![preview, total_size, updated_raw, clip_id.0],
+        )?;
+        tx.execute(
+            "INSERT INTO clips_fts(clips_fts, rowid, preview) VALUES('delete', ?1, ?2)",
+            params![clip_id.0, old_preview],
+        )?;
+        tx.execute(
+            "INSERT INTO clips_fts(rowid, preview) VALUES(?1, ?2)",
+            params![clip_id.0, preview],
+        )?;
+        tx.execute("DELETE FROM clips_text_fts WHERE rowid = ?1", [clip_id.0])?;
+        if !fts_text.is_empty() {
+            tx.execute(
+                "INSERT INTO clips_text_fts(rowid, full_text) VALUES(?1, ?2)",
+                params![clip_id.0, fts_text],
+            )?;
+        }
+
+        let summary = tx.query_row(
+            "SELECT id, created_at, last_used_at, preview, source_app, kind,
+                    total_size, raw_size, pinned, group_id, thumb_id
+             FROM clips WHERE id = ?1",
+            [clip_id.0],
+            map_summary,
+        )?;
+        tx.commit()?;
+        Ok(summary)
     }
 
     pub fn list_groups(&self) -> Result<Vec<GroupRecord>, StoreError> {
@@ -1092,5 +1207,31 @@ mod tests {
         assert!(store.delete_group(child.id).unwrap());
         let summary_after = &store.list_summaries(1).unwrap()[0];
         assert_eq!(summary_after.group_id, None);
+    }
+
+    #[test]
+    fn filters_storage_by_text_and_edits_clip_text_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ClipStore::open(dir.path().join("diptych.db"), StoreOptions::default()).unwrap();
+        let id = match store.insert_clip(text_clip("hello world", 10, false)).unwrap() {
+            InsertOutcome::Inserted(id) => id,
+            _ => unreachable!(),
+        };
+        let _other = store.insert_clip(text_clip("unrelated", 20, false)).unwrap();
+
+        let filtered = store
+            .query_storage(&StorageQuery {
+                text_filter: Some("world".to_string()),
+                limit: 10,
+                ..StorageQuery::default()
+            })
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, id);
+
+        let updated = store.update_clip_text(id, "updated snippet text").unwrap();
+        assert_eq!(updated.preview, "updated snippet text");
+        let fts_hits = store.search_full_text("updated snippet", 10).unwrap();
+        assert_eq!(fts_hits, vec![id]);
     }
 }
