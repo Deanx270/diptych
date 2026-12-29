@@ -6,6 +6,7 @@ pub mod format_policy;
 pub mod hash;
 pub mod model;
 pub mod retention;
+pub mod search;
 
 pub use format_policy::{
     CapturePlan, CaptureSkipReason, FormatDecision, FormatDisposition, FormatOffer, FormatPolicy,
@@ -21,3 +22,4 @@ pub use retention::{
     PendingDeleteBatch, RetentionCandidate, RetentionPlan, RetentionPolicy, UndoQueue, chunk_ids,
     plan_retention,
 };
+pub use search::{SearchHit, SearchIndex, SearchMode, SearchQuery, SearchResult};

@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 blake3 = "1.8"
+frizbee = "0.13"
 
 [lints]
 workspace = true
