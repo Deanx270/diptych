@@ -8,19 +8,19 @@ use windows::Win32::Graphics::Direct2D::{
 
 use crate::d2d::{
     D2dResources, TextAlign, TextStyle, colorf, create_bitmap_from_png, d2d_rect, draw_line,
-    draw_text, fill_rect, fill_round, pop_clip, push_clip, stroke_round,
+    draw_text, fill_rect, fill_round, measure_text_width, pop_clip, push_clip, stroke_round,
 };
 use crate::state::{
     FilterChip, POPUP_FOOTER_HEIGHT, POPUP_HEADER_HEIGHT, POPUP_SLOT_GUTTER, POPUP_TEXT_ROW_DOUBLE,
-    PopupState, PreviewContent, RectF, SETTINGS_FOOTER_HEIGHT, SETTINGS_HEADER_HEIGHT,
+    PopupHit, PopupState, PreviewContent, RectF, SETTINGS_FOOTER_HEIGHT, SETTINGS_HEADER_HEIGHT,
     STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT, STORAGE_FOOTER_HEIGHT, STORAGE_ROW_HEIGHT,
-    STORAGE_SUMMARY_HEIGHT, SettingsState, StorageChip, StorageState, popup_chip_rects,
-    popup_list_rect, popup_paste_button_rect, popup_preview_rect, popup_preview_toggle_rect,
-    popup_search_rect, popup_storage_link_rect, quick_slot_label, settings_cancel_rect,
-    settings_excluded_rect, settings_hotkey_rect, settings_max_bytes_rect, settings_max_clips_rect,
-    settings_placement_rects, settings_save_rect, settings_theme_rects, settings_toggle_rect,
-    storage_chip_rects, storage_delete_button_rect, storage_select_visible_rect,
-    storage_undo_button_rect,
+    STORAGE_SUMMARY_HEIGHT, SettingsHit, SettingsState, StorageChip, StorageHit, StorageState,
+    popup_chip_rects, popup_list_rect, popup_paste_button_rect, popup_preview_rect,
+    popup_preview_toggle_rect, popup_search_clear_rect, popup_search_rect, popup_storage_link_rect,
+    quick_slot_label, settings_cancel_rect, settings_excluded_rect, settings_hotkey_rect,
+    settings_max_bytes_rect, settings_max_clips_rect, settings_placement_rects, settings_save_rect,
+    settings_theme_rects, settings_toggle_rect, storage_chip_rects, storage_delete_button_rect,
+    storage_select_visible_rect, storage_undo_button_rect,
 };
 use crate::theme::{ThemeMode, ThemePalette, radii, spacing};
 
@@ -58,18 +58,40 @@ pub fn render_popup(
     );
 
     let search_rect = popup_search_rect(width);
+    let search_hovered = state.hovered == Some(PopupHit::SearchBox);
     let search_fill = if palette.is_dark {
         palette.bg_sunken
     } else {
         palette.bg_surface
     };
     fill_round(target, search_rect, radii::WELL, search_fill);
-    stroke_round(target, search_rect, radii::WELL, 1.25, palette.border_strong);
-
-    let (search_text, search_color) = if state.query.is_empty() {
-        ("Search...", palette.text_muted)
+    let (search_stroke_w, search_stroke_col) = if state.search_focused {
+        (1.5, palette.accent_ring)
+    } else if search_hovered {
+        (1.25, palette.text_secondary)
     } else {
+        (1.25, palette.border_strong)
+    };
+    stroke_round(
+        target,
+        search_rect,
+        radii::WELL,
+        search_stroke_w,
+        search_stroke_col,
+    );
+
+    let has_query = !state.query.is_empty();
+    let right_pad = match (has_query, state.always_on_top) {
+        (true, true) => 68.0,
+        (true, false) => 30.0,
+        (false, true) => 46.0,
+        (false, false) => 10.0,
+    };
+    let text_right = (search_rect.right - right_pad).max(search_rect.left + 20.0);
+    let (search_text, search_color) = if has_query {
         (state.query.as_str(), palette.text_primary)
+    } else {
+        ("Search...", palette.text_muted)
     };
     draw_text(
         target,
@@ -78,22 +100,55 @@ pub fn render_popup(
         RectF::new(
             search_rect.left + 10.0,
             search_rect.top,
-            search_rect.right - if state.always_on_top { 56.0 } else { 10.0 },
+            text_right,
             search_rect.bottom,
         ),
         TextStyle::Input,
         TextAlign::Leading,
         search_color,
     );
+    if state.search_focused && state.caret_visible {
+        let query_w = measure_text_width(res, &state.query, TextStyle::Input);
+        let caret_x = (search_rect.left + 10.0 + query_w).clamp(search_rect.left + 10.0, text_right - 1.5);
+        fill_rect(
+            target,
+            RectF::new(caret_x, search_rect.top + 7.0, caret_x + 1.5, search_rect.bottom - 7.0),
+            palette.accent_ring,
+        );
+    }
+    if has_query {
+        let clear_rect = popup_search_clear_rect(width);
+        if state.hovered == Some(PopupHit::SearchClear) {
+            fill_round(target, clear_rect, clear_rect.height() * 0.5, palette.bg_hover);
+        }
+        draw_text(
+            target,
+            res,
+            "×",
+            clear_rect,
+            TextStyle::Input,
+            TextAlign::Center,
+            if state.hovered == Some(PopupHit::SearchClear) {
+                palette.text_primary
+            } else {
+                palette.text_muted
+            },
+        );
+    }
     if state.always_on_top {
+        let pin_right = if has_query {
+            search_rect.right - 30.0
+        } else {
+            search_rect.right - 10.0
+        };
         draw_text(
             target,
             res,
             "PIN",
             RectF::new(
-                search_rect.right - 46.0,
+                pin_right - 34.0,
                 search_rect.top,
-                search_rect.right - 10.0,
+                pin_right,
                 search_rect.bottom,
             ),
             TextStyle::Meta,
@@ -103,12 +158,13 @@ pub fn render_popup(
     }
 
     for (chip, rect) in popup_chip_rects() {
-        draw_chip(
+        draw_chip_hovered(
             target,
             res,
             rect,
             FilterChip::label(chip),
             state.chip == chip,
+            state.hovered == Some(PopupHit::FilterChip(chip)),
             palette,
         );
     }
@@ -185,6 +241,9 @@ pub fn render_popup(
                 );
                 stroke_round(target, sel_rect, radii::ROW, 1.5, palette.accent_ring);
             } else {
+                if state.hovered == Some(PopupHit::Row(idx)) {
+                    fill_rect(target, paint_rect, palette.bg_hover);
+                }
                 if draw_i > 0 && !prev_selected {
                     draw_line(
                         target,
@@ -346,7 +405,19 @@ pub fn render_popup(
         palette.bg_elevated,
     );
     draw_line(target, 0.0, footer_top, width, footer_top, palette.border_subtle);
-    let hint = state.status_hint.as_deref().unwrap_or("");
+    let count_hint;
+    let hint = if let Some(msg) = state.status_hint.as_deref() {
+        msg
+    } else if !state.query.is_empty() || state.chip != FilterChip::All {
+        count_hint = match state.rows.len() {
+            0 => "No matches".to_string(),
+            1 => "1 match".to_string(),
+            n => format!("{n} matches"),
+        };
+        &count_hint
+    } else {
+        ""
+    };
     draw_text(
         target,
         res,
@@ -356,6 +427,7 @@ pub fn render_popup(
         TextAlign::Leading,
         palette.text_muted,
     );
+    let preview_hovered = state.hovered == Some(PopupHit::PreviewToggle);
     draw_text(
         target,
         res,
@@ -367,8 +439,13 @@ pub fn render_popup(
         popup_preview_toggle_rect(width, height),
         TextStyle::Meta,
         TextAlign::Trailing,
-        palette.text_secondary,
+        if preview_hovered {
+            palette.text_primary
+        } else {
+            palette.text_secondary
+        },
     );
+    let storage_hovered = state.hovered == Some(PopupHit::StorageLink);
     draw_text(
         target,
         res,
@@ -376,7 +453,11 @@ pub fn render_popup(
         popup_storage_link_rect(width, height),
         TextStyle::Meta,
         TextAlign::Trailing,
-        palette.accent_text,
+        if storage_hovered {
+            palette.accent_hover
+        } else {
+            palette.accent_text
+        },
     );
 
     unsafe {
@@ -529,7 +610,16 @@ fn render_preview_pane(
         );
 
         let btn = popup_paste_button_rect(width, height);
-        fill_round(target, btn, radii::BUTTON, palette.accent_solid);
+        fill_round(
+            target,
+            btn,
+            radii::BUTTON,
+            if state.hovered == Some(PopupHit::PasteButton) {
+                palette.accent_hover
+            } else {
+                palette.accent_solid
+            },
+        );
         draw_text(
             target,
             res,
@@ -617,12 +707,13 @@ pub fn render_storage(
         palette.border_subtle,
     );
     for (chip, rect) in storage_chip_rects() {
-        draw_chip(
+        draw_chip_hovered(
             target,
             res,
             rect,
             StorageChip::label(chip),
             state.chip == chip,
+            state.hovered == Some(StorageHit::FilterChip(chip)),
             palette,
         );
     }
@@ -659,8 +750,14 @@ pub fn render_storage(
         for (idx, row_rect, check_rect, inspect_rect) in state.row_layout(width, height) {
             let row = &state.rows[idx];
             let checked = state.selected.contains(&row.id);
+            let row_hovered = matches!(
+                state.hovered,
+                Some(StorageHit::Checkbox(id) | StorageHit::InspectFormats(id)) if id == row.id
+            );
             if checked {
                 fill_rect(target, row_rect, palette.accent_tint);
+            } else if row_hovered {
+                fill_rect(target, row_rect, palette.bg_hover);
             }
             draw_line(
                 target,
@@ -954,12 +1051,15 @@ pub fn render_settings(
         palette.text_primary,
     );
     let hk_rect = settings_hotkey_rect(width);
+    let hk_hovered = state.hovered == Some(SettingsHit::HotkeyButton);
     fill_round(
         target,
         hk_rect,
         radii::BUTTON,
         if state.recording_hotkey {
             palette.accent_tint
+        } else if hk_hovered {
+            palette.bg_hover
         } else if palette.is_dark {
             palette.bg_sunken
         } else {
@@ -973,19 +1073,16 @@ pub fn render_settings(
         if state.recording_hotkey { 1.5 } else { 1.0 },
         if state.recording_hotkey {
             palette.accent_ring
+        } else if hk_hovered {
+            palette.text_secondary
         } else {
             palette.border_strong
         },
     );
-    let hk_text = if state.recording_hotkey {
-        "Press new shortcut (Esc to cancel)..."
-    } else {
-        state.hotkey_label.as_str()
-    };
     draw_text(
         target,
         res,
-        hk_text,
+        state.hotkey_label.as_str(),
         RectF::new(hk_rect.left + 10.0, hk_rect.top, hk_rect.right - 10.0, hk_rect.bottom),
         TextStyle::Body,
         TextAlign::Center,
@@ -1022,7 +1119,15 @@ pub fn render_settings(
             ThemeMode::Dark => "Dark",
             ThemeMode::Light => "Light",
         };
-        draw_chip(target, res, rect, label, state.theme == mode, palette);
+        draw_chip_hovered(
+            target,
+            res,
+            rect,
+            label,
+            state.theme == mode,
+            state.hovered == Some(SettingsHit::Theme(mode)),
+            palette,
+        );
     }
 
     draw_text(
@@ -1035,30 +1140,40 @@ pub fn render_settings(
         palette.text_primary,
     );
     for (choice, rect) in settings_placement_rects() {
-        draw_chip(
+        draw_chip_hovered(
             target,
             res,
             rect,
             choice.label(),
             state.placement == choice,
+            state.hovered == Some(SettingsHit::Placement(choice)),
             palette,
         );
     }
 
     let toggles = [
-        (state.autostart, "Start Diptych with Windows"),
+        (state.autostart, "Start Diptych with Windows", SettingsHit::ToggleAutostart),
         (
             state.hide_on_hotkey_if_visible,
             "Hide popup on hotkey if already open",
+            SettingsHit::ToggleHideOnHotkey,
         ),
-        (state.paste_after_select, "Paste immediately after selection"),
+        (
+            state.paste_after_select,
+            "Paste immediately after selection",
+            SettingsHit::TogglePasteAfterSelect,
+        ),
         (
             state.update_order_on_paste,
             "Move pasted clip to top of list",
+            SettingsHit::ToggleUpdateOrderOnPaste,
         ),
     ];
-    for (i, (checked, label)) in toggles.into_iter().enumerate() {
+    for (i, (checked, label, hit)) in toggles.into_iter().enumerate() {
         let row = settings_toggle_rect(i, width);
+        if state.hovered == Some(hit) {
+            fill_round(target, row, radii::ROW, palette.bg_hover);
+        }
         let box_rect = RectF::new(row.left, row.top + 3.0, row.left + 18.0, row.top + 21.0);
         if checked {
             fill_round(target, box_rect, 4.0, palette.accent_solid);
@@ -1086,7 +1201,16 @@ pub fn render_settings(
     }
 
     let clips_rect = settings_max_clips_rect(width);
-    fill_round(target, clips_rect, radii::BUTTON, palette.bg_elevated);
+    fill_round(
+        target,
+        clips_rect,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::CycleMaxClips) {
+            palette.bg_hover
+        } else {
+            palette.bg_elevated
+        },
+    );
     stroke_round(target, clips_rect, radii::BUTTON, 1.0, palette.border_strong);
     draw_text(
         target,
@@ -1099,7 +1223,16 @@ pub fn render_settings(
     );
 
     let bytes_rect = settings_max_bytes_rect(width);
-    fill_round(target, bytes_rect, radii::BUTTON, palette.bg_elevated);
+    fill_round(
+        target,
+        bytes_rect,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::CycleMaxBytes) {
+            palette.bg_hover
+        } else {
+            palette.bg_elevated
+        },
+    );
     stroke_round(target, bytes_rect, radii::BUTTON, 1.0, palette.border_strong);
     draw_text(
         target,
@@ -1163,6 +1296,16 @@ pub fn render_settings(
         TextAlign::Leading,
         excl_color,
     );
+    if state.editing_excluded && state.caret_visible {
+        let excl_w = measure_text_width(res, &state.excluded_apps, TextStyle::Body);
+        let caret_x =
+            (excl_rect.left + 10.0 + excl_w).clamp(excl_rect.left + 10.0, excl_rect.right - 11.5);
+        fill_rect(
+            target,
+            RectF::new(caret_x, excl_rect.top + 7.0, caret_x + 1.5, excl_rect.bottom - 7.0),
+            palette.accent_ring,
+        );
+    }
 
     let footer_top = height - SETTINGS_FOOTER_HEIGHT;
     fill_rect(
@@ -1182,7 +1325,16 @@ pub fn render_settings(
     );
 
     let cancel_rect = settings_cancel_rect(width, height);
-    fill_round(target, cancel_rect, radii::BUTTON, palette.bg_surface);
+    fill_round(
+        target,
+        cancel_rect,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::Cancel) {
+            palette.bg_hover
+        } else {
+            palette.bg_surface
+        },
+    );
     stroke_round(target, cancel_rect, radii::BUTTON, 1.0, palette.border_strong);
     draw_text(
         target,
@@ -1195,7 +1347,16 @@ pub fn render_settings(
     );
 
     let save_rect = settings_save_rect(width, height);
-    fill_round(target, save_rect, radii::BUTTON, palette.accent_solid);
+    fill_round(
+        target,
+        save_rect,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::Save) {
+            palette.accent_hover
+        } else {
+            palette.accent_solid
+        },
+    );
     draw_text(
         target,
         res,
@@ -1258,12 +1419,13 @@ fn draw_thumb_or_badge(
     }
 }
 
-fn draw_chip(
+fn draw_chip_hovered(
     target: &ID2D1HwndRenderTarget,
     res: &D2dResources,
     rect: RectF,
     label: &str,
     active: bool,
+    hovered: bool,
     palette: &ThemePalette,
 ) {
     let radius = rect.height() * 0.5;
@@ -1271,8 +1433,27 @@ fn draw_chip(
         fill_round(target, rect, radius, palette.accent_tint);
         stroke_round(target, rect, radius, 1.0, palette.accent_ring);
     } else {
-        fill_round(target, rect, radius, palette.bg_surface);
-        stroke_round(target, rect, radius, 1.0, palette.border_subtle);
+        fill_round(
+            target,
+            rect,
+            radius,
+            if hovered {
+                palette.bg_hover
+            } else {
+                palette.bg_surface
+            },
+        );
+        stroke_round(
+            target,
+            rect,
+            radius,
+            1.0,
+            if hovered {
+                palette.border_strong
+            } else {
+                palette.border_subtle
+            },
+        );
     }
     draw_text(
         target,
@@ -1283,6 +1464,8 @@ fn draw_chip(
         TextAlign::Center,
         if active {
             palette.accent_tint_text
+        } else if hovered {
+            palette.text_primary
         } else {
             palette.text_secondary
         },

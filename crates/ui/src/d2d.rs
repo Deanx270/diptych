@@ -18,8 +18,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -314,6 +315,28 @@ pub fn draw_text(
             D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             DWRITE_MEASURING_MODE_NATURAL,
         );
+    }
+}
+
+/// Measures single-line advance width (including trailing spaces) for caret placement.
+#[must_use]
+pub fn measure_text_width(res: &D2dResources, text: &str, style: TextStyle) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let fmt = res.format(style);
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: DirectWrite factory, format, and UTF-16 slice are valid for the call duration.
+    unsafe {
+        let Ok(layout) = res.dwrite.CreateTextLayout(&wide, fmt, 4096.0, 64.0) else {
+            return 0.0;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            metrics.widthIncludingTrailingWhitespace
+        } else {
+            0.0
+        }
     }
 }
 

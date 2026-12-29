@@ -219,6 +219,8 @@ pub enum PreviewContent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupHit {
+    SearchBox,
+    SearchClear,
     FilterChip(FilterChip),
     Row(usize),
     PasteButton,
@@ -234,6 +236,9 @@ pub struct PopupState {
     pub thumb_dims: HashMap<ClipId, (u32, u32)>,
     pub selected: usize,
     pub scroll_offset: usize,
+    pub search_focused: bool,
+    pub caret_visible: bool,
+    pub hovered: Option<PopupHit>,
     pub always_on_top: bool,
     pub preview_open: bool,
     pub preview_clip_id: Option<ClipId>,
@@ -359,6 +364,12 @@ impl PopupState {
 
     #[must_use]
     pub fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Option<PopupHit> {
+        if !self.query.is_empty() && popup_search_clear_rect(width).contains(x, y) {
+            return Some(PopupHit::SearchClear);
+        }
+        if popup_search_rect(width).contains(x, y) {
+            return Some(PopupHit::SearchBox);
+        }
         for (chip, rect) in popup_chip_rects() {
             if rect.contains(x, y) {
                 return Some(PopupHit::FilterChip(chip));
@@ -502,6 +513,7 @@ pub struct StorageState {
     pub undo_bytes: u64,
     pub busy: bool,
     pub status_message: Option<String>,
+    pub hovered: Option<StorageHit>,
 }
 
 impl StorageState {
@@ -735,6 +747,8 @@ pub struct SettingsState {
     pub max_total_bytes: Option<u64>,
     pub excluded_apps: String,
     pub editing_excluded: bool,
+    pub caret_visible: bool,
+    pub hovered: Option<SettingsHit>,
     pub config_path: String,
 }
 
@@ -819,6 +833,12 @@ impl SettingsState {
 #[must_use]
 pub fn popup_search_rect(width: f32) -> RectF {
     RectF::new(spacing::SM + 32.0, 7.0, width - spacing::SM - 2.0, 37.0)
+}
+
+#[must_use]
+pub fn popup_search_clear_rect(width: f32) -> RectF {
+    let sr = popup_search_rect(width);
+    RectF::new(sr.right - 26.0, sr.top + 4.0, sr.right - 4.0, sr.bottom - 4.0)
 }
 
 #[must_use]
