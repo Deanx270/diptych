@@ -18,7 +18,8 @@ use diptych_platform_win32::{
     WindowHandle, accept_file_drops, add_clipboard_listener, build_hdrop_bytes,
     clamp_window_to_monitor, drag_threshold, extract_dropped_files, flush_ole_clipboard,
     format_hotkey, format_modifier_prefix, is_system_dark_mode, parse_global_hotkey,
-    parse_key_combo, position_popup_with_previous, process_name_for_hwnd, read_clipboard_clip,
+    parse_key_combo, pick_open_file, position_popup_with_previous, process_name_for_hwnd,
+    read_clipboard_clip,
     register_global_hotkey, remove_clipboard_listener, resolve_write_format_id, restore_foreground,
     send_ctrl_v, send_key_combo, set_autostart, start_ole_drag, to_wide_null,
     unregister_global_hotkey, write_clipboard_formats,
@@ -94,6 +95,8 @@ const MENU_RETENTION: usize = 1007;
 const MENU_DELETE_UNUSED: usize = 1010;
 const MENU_BACKUP_DB: usize = 1011;
 const MENU_COMPACT_DB: usize = 1012;
+const MENU_SAVE_CURRENT: usize = 1013;
+const MENU_RESTORE_DB: usize = 1014;
 const MENU_SETTINGS: usize = 1009;
 const MENU_QUIT: usize = 1008;
 
@@ -105,6 +108,7 @@ const ROW_MENU_COMPARE: usize = 2005;
 const ROW_MENU_PROPERTIES: usize = 2006;
 const ROW_MENU_EXPORT: usize = 2007;
 const ROW_MENU_DELETE: usize = 2008;
+const ROW_MENU_PASTE_FORMAT: usize = 2009;
 const ROW_MENU_VIEW_GROUPS: usize = 2010;
 const ROW_MENU_NEW_GROUP_SEL: usize = 2011;
 const ROW_MENU_NEW_GROUP_EMPTY: usize = 2012;
@@ -144,6 +148,7 @@ struct RowMenuSnapshot {
 enum RowMenuAction {
     Paste,
     PastePlain,
+    PasteFormat,
     SpecialPaste(TextTransform),
     CopyOnly,
     TogglePin,
@@ -210,6 +215,7 @@ struct AppState {
     pending_row_drag: Option<PendingRowDrag>,
     in_drag: bool,
     in_menu: bool,
+    pending_format_picker: Option<(ClipId, Vec<(FormatId, String)>)>,
     undo: UndoQueue,
     worker: WorkerHandle,
     tray: Option<TrayIcon>,
@@ -477,6 +483,7 @@ fn main() {
             pending_row_drag: None,
             in_drag: false,
             in_menu: false,
+            pending_format_picker: None,
             undo: UndoQueue::new(UNDO_GRACE_MS),
             worker,
             tray,
@@ -1663,6 +1670,45 @@ fn handle_worker_events(state: &mut AppState) {
                 request_storage_refresh(state);
                 invalidate(state.storage_hwnd);
             }
+            WorkerEvent::PasteFormatsLoaded {
+                id,
+                formats,
+                has_synthesized_dib,
+            } => {
+                let mut choices: Vec<(FormatId, String)> = formats
+                    .into_iter()
+                    .map(|m| {
+                        let label = format!(
+                            "{} ({})",
+                            m.format.as_str(),
+                            format_bytes(m.stored_size_bytes)
+                        );
+                        (m.format, label)
+                    })
+                    .collect();
+                if has_synthesized_dib {
+                    choices.push((
+                        FormatId::new(FormatId::DIB),
+                        "CF_DIB (synthesized from PNG)".to_string(),
+                    ));
+                }
+                if choices.is_empty() {
+                    state.popup.status_hint = Some("No stored formats available".to_string());
+                    invalidate(state.popup_hwnd);
+                } else {
+                    state.pending_format_picker = Some((id, choices));
+                }
+            }
+            WorkerEvent::DatabaseRestored(msg) => {
+                state.popup_thumbs.clear();
+                state.storage_thumbs.clear();
+                state.thumb_inflight.clear();
+                state.popup.clear_multi_select();
+                state.popup.status_hint = Some(msg.clone());
+                state.storage.status_message = Some(msg);
+                invalidate(state.popup_hwnd);
+                invalidate(state.storage_hwnd);
+            }
             WorkerEvent::Status(msg) => {
                 state.popup.status_hint = Some(msg.clone());
                 state.storage.status_message = Some(msg);
@@ -1727,6 +1773,12 @@ fn track_row_context_menu(
                 }
                 add_sub(menu, special, "Special Paste");
             }
+            add(
+                menu,
+                ROW_MENU_PASTE_FORMAT,
+                "Paste Format...\tAlt+F",
+                MF_STRING | if single { 0 } else { MF_GRAYED },
+            );
             add(
                 menu,
                 ROW_MENU_COPY,
@@ -1869,6 +1921,7 @@ fn track_row_context_menu(
             0 => None,
             ROW_MENU_PASTE => Some(RowMenuAction::Paste),
             ROW_MENU_PASTE_PLAIN => Some(RowMenuAction::PastePlain),
+            ROW_MENU_PASTE_FORMAT => Some(RowMenuAction::PasteFormat),
             ROW_MENU_COPY => Some(RowMenuAction::CopyOnly),
             ROW_MENU_PIN => Some(RowMenuAction::TogglePin),
             ROW_MENU_VIEW_GROUPS => Some(RowMenuAction::ToggleGroupsBar),
@@ -1927,6 +1980,11 @@ fn execute_row_menu_action(state: &mut AppState, action: RowMenuAction, snap: &R
                     target_hwnd: state.last_foreground,
                     update_order: state.config.update_order_on_paste,
                 });
+            }
+        }
+        RowMenuAction::PasteFormat => {
+            if let Some(id) = snap.primary_id {
+                state.worker.send(WorkerJob::LoadPasteFormats(id));
             }
         }
         RowMenuAction::SpecialPaste(transform) => {
@@ -1992,6 +2050,33 @@ fn execute_row_menu_action(state: &mut AppState, action: RowMenuAction, snap: &R
     }
 }
 
+fn track_format_picker_menu(hwnd: HWND, choices: &[(FormatId, String)]) -> Option<FormatId> {
+    // SAFETY: Standard Win32 popup menu construction and cleanup.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        for (idx, (_, label)) in choices.iter().enumerate() {
+            let wide = to_wide_null(label);
+            AppendMenuW(menu, MF_STRING, idx + 1, wide.as_ptr());
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        ) as usize;
+        DestroyMenu(menu);
+        (cmd >= 1 && cmd <= choices.len()).then(|| choices[cmd - 1].0.clone())
+    }
+}
+
 fn show_tray_menu(state: &mut AppState) {
     // SAFETY: Standard Win32 popup menu construction and cleanup.
     unsafe {
@@ -2013,6 +2098,7 @@ fn show_tray_menu(state: &mut AppState) {
             "Pause Capture",
             MF_STRING | if state.paused { MF_CHECKED } else { MF_UNCHECKED },
         );
+        add(MENU_SAVE_CURRENT, "Save Current Clipboard", MF_STRING);
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         add(
             MENU_THEME_SYSTEM,
@@ -2047,6 +2133,7 @@ fn show_tray_menu(state: &mut AppState) {
         add(MENU_RETENTION, "Run Retention Now", MF_STRING);
         add(MENU_DELETE_UNUSED, "Delete Unused Clips", MF_STRING);
         add(MENU_BACKUP_DB, "Backup Database", MF_STRING);
+        add(MENU_RESTORE_DB, "Restore Database...", MF_STRING);
         add(MENU_COMPACT_DB, "Compact Database", MF_STRING);
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         add(MENU_QUIT, "Quit", MF_STRING);
@@ -2162,7 +2249,31 @@ unsafe extern "system" fn msg_wnd_proc(
             0
         }
         WM_APP_WORKER_DONE => {
-            with_app(handle_worker_events);
+            let mut picker = None;
+            let mut popup_raw = ptr::null_mut();
+            with_app(|state| {
+                handle_worker_events(state);
+                if let Some(pending) = state.pending_format_picker.take() {
+                    state.in_menu = true;
+                    popup_raw = state.popup_hwnd.as_raw();
+                    picker = Some(pending);
+                }
+            });
+            if let Some((id, choices)) = picker {
+                // Run TrackPopupMenu outside `with_app` so nested messages never re-borrow `APP`.
+                let picked = track_format_picker_menu(popup_raw, &choices);
+                with_app(|state| {
+                    state.in_menu = false;
+                    if let Some(format) = picked {
+                        state.worker.send(WorkerJob::PrepareSingleFormatPaste {
+                            id,
+                            format,
+                            target_hwnd: state.last_foreground,
+                            update_order: state.config.update_order_on_paste,
+                        });
+                    }
+                });
+            }
             0
         }
         WM_APP_SHOW_POPUP => {
@@ -2219,11 +2330,56 @@ unsafe extern "system" fn msg_wnd_proc(
         }
         WM_COMMAND => {
             let cmd = wparam & 0xffff;
+            if cmd == MENU_RESTORE_DB {
+                let mut dialog_ctx = None;
+                with_app(|state| {
+                    let initial_dir = state
+                        .config
+                        .resolve_db_path(&state.config_path)
+                        .parent()
+                        .map(|p| p.join("backups"));
+                    dialog_ctx = Some((state.msg_hwnd, initial_dir));
+                });
+                if let Some((owner, initial_dir)) = dialog_ctx
+                    && let Some(chosen) = pick_open_file(
+                        owner,
+                        "Restore Diptych Database",
+                        initial_dir.as_deref(),
+                        "SQLite Database (*.db)",
+                        "*.db",
+                    )
+                {
+                    with_app(|state| {
+                        state.popup.status_hint = Some("Restoring database...".to_string());
+                        state.storage.status_message = Some("Restoring database...".to_string());
+                        state.worker.send(WorkerJob::RestoreDatabase(chosen));
+                    });
+                }
+                return 0;
+            }
             with_app(|state| match cmd {
                 MENU_OPEN => show_popup(state, PopupAnchorMode::Cursor),
                 MENU_STORAGE => show_storage(state),
                 MENU_SETTINGS => open_settings(state),
                 MENU_PAUSE => state.paused = !state.paused,
+                MENU_SAVE_CURRENT => {
+                    match read_clipboard_clip(
+                        state.msg_hwnd,
+                        state.registered,
+                        now_unix_ms(),
+                        &state.config.format_policy(),
+                    ) {
+                        Ok(Some((raw, privacy))) => {
+                            state.worker.send(WorkerJob::Capture { raw, privacy });
+                            state.popup.status_hint = Some("Saved current clipboard".to_string());
+                        }
+                        _ => {
+                            state.popup.status_hint =
+                                Some("Clipboard is empty or excluded".to_string());
+                        }
+                    }
+                    invalidate(state.popup_hwnd);
+                }
                 MENU_THEME_SYSTEM => {
                     state.theme_mode = ThemeMode::System;
                     apply_theme_change(state);
@@ -2243,6 +2399,7 @@ unsafe extern "system" fn msg_wnd_proc(
                     state.storage.status_message = Some("Backing up database...".to_string());
                     state.worker.send(WorkerJob::BackupDatabase);
                 }
+                MENU_RESTORE_DB => {}
                 MENU_COMPACT_DB => {
                     state.popup.status_hint = Some("Compacting database...".to_string());
                     state.storage.status_message = Some("Compacting database...".to_string());
@@ -2333,6 +2490,14 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             if vk == VK_RETURN {
                 with_app(open_properties_for_selected);
+                return 0;
+            }
+            if vk == u16::from(b'F') {
+                with_app(|state| {
+                    if let Some(id) = state.popup.selected_row().map(|r| r.id) {
+                        state.worker.send(WorkerJob::LoadPasteFormats(id));
+                    }
+                });
                 return 0;
             }
             if vk == u16::from(b'D') {

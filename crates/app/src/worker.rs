@@ -84,6 +84,13 @@ pub enum WorkerJob {
         target_hwnd: WindowHandle,
         update_order: bool,
     },
+    LoadPasteFormats(ClipId),
+    PrepareSingleFormatPaste {
+        id: ClipId,
+        format: FormatId,
+        target_hwnd: WindowHandle,
+        update_order: bool,
+    },
     CopyOnly {
         id: ClipId,
     },
@@ -112,6 +119,7 @@ pub enum WorkerJob {
     DeleteUnusedClips,
     ExportClip(ClipId),
     BackupDatabase,
+    RestoreDatabase(PathBuf),
     CompactDatabase,
     RunRetention,
     Shutdown,
@@ -177,6 +185,12 @@ pub enum WorkerEvent {
         id: ClipId,
         formats: Vec<StoredFormatMeta>,
     },
+    PasteFormatsLoaded {
+        id: ClipId,
+        formats: Vec<StoredFormatMeta>,
+        has_synthesized_dib: bool,
+    },
+    DatabaseRestored(String),
     PasteReady {
         target_hwnd: WindowHandle,
         formats: Vec<(FormatId, Vec<u8>)>,
@@ -636,6 +650,68 @@ impl WorkerHandle {
                             let _ = store.touch_last_used(id, now);
                         }
                     }
+                    WorkerJob::LoadPasteFormats(id) => match store.clip_formats_meta(id) {
+                        Ok(formats) => {
+                            let has_png = formats.iter().any(|f| f.format.as_str() == FormatId::PNG);
+                            let has_dib = formats
+                                .iter()
+                                .any(|f| matches!(f.format.as_str(), FormatId::DIB | FormatId::DIB_V5));
+                            emit(
+                                &evt_tx,
+                                notify_hwnd,
+                                WorkerEvent::PasteFormatsLoaded {
+                                    id,
+                                    formats,
+                                    has_synthesized_dib: has_png && !has_dib,
+                                },
+                            );
+                        }
+                        Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                    },
+                    WorkerJob::PrepareSingleFormatPaste {
+                        id,
+                        format,
+                        target_hwnd,
+                        update_order,
+                    } => {
+                        let bytes = store
+                            .read_format_bytes(id, &format)
+                            .ok()
+                            .or_else(|| {
+                                (format.as_str() == FormatId::DIB)
+                                    .then(|| {
+                                        store
+                                            .read_format_bytes(id, &FormatId::new(FormatId::PNG))
+                                            .ok()
+                                            .and_then(|png| synthesize_dib_from_png(&png))
+                                    })
+                                    .flatten()
+                            });
+                        match bytes {
+                            Some(data) => {
+                                if update_order {
+                                    let _ = store.touch_last_used(id, now_unix_ms());
+                                }
+                                emit(
+                                    &evt_tx,
+                                    notify_hwnd,
+                                    WorkerEvent::PasteReady {
+                                        target_hwnd,
+                                        formats: vec![(format, data)],
+                                    },
+                                );
+                            }
+                            None => emit(
+                                &evt_tx,
+                                notify_hwnd,
+                                WorkerEvent::Error(format!(
+                                    "Format {} is unavailable for clip #{}.",
+                                    format.as_str(),
+                                    id.0
+                                )),
+                            ),
+                        }
+                    }
                     WorkerJob::BackupDatabase => {
                         let backup_dir = store
                             .db_path()
@@ -656,6 +732,33 @@ impl WorkerHandle {
                                 );
                             }
                             Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err.to_string())),
+                        }
+                    }
+                    WorkerJob::RestoreDatabase(src_path) => {
+                        let reopen_opts = StoreOptions {
+                            external_blob_threshold_bytes: format_policy
+                                .external_blob_threshold_bytes,
+                            zstd_threshold_bytes: format_policy.zstd_threshold_bytes,
+                            enable_mmap: is_local_fixed_drive(&db_path),
+                        };
+                        match restore_database_in_place(&mut store, &db_path, reopen_opts, &src_path)
+                        {
+                            Ok((count, name)) => {
+                                emit(
+                                    &evt_tx,
+                                    notify_hwnd,
+                                    WorkerEvent::DatabaseRestored(format!(
+                                        "Restored {count} clip(s) from {name}"
+                                    )),
+                                );
+                                if let Ok(list) = store.list_summaries(25_000) {
+                                    emit(&evt_tx, notify_hwnd, WorkerEvent::InitialSummaries(list));
+                                }
+                                if let Ok(groups) = store.list_groups() {
+                                    emit(&evt_tx, notify_hwnd, WorkerEvent::GroupsLoaded(groups));
+                                }
+                            }
+                            Err(err) => emit(&evt_tx, notify_hwnd, WorkerEvent::Error(err)),
                         }
                     }
                     WorkerJob::CompactDatabase => match store.checkpoint_and_vacuum() {
@@ -1008,6 +1111,92 @@ fn build_drag_payload(
         file_count,
         clip_count: clips.len(),
     })
+}
+
+fn restore_database_in_place(
+    store_slot: &mut ClipStore,
+    db_path: &Path,
+    options: StoreOptions,
+    src_path: &Path,
+) -> Result<(usize, String), String> {
+    if !src_path.is_file() {
+        return Err("Selected backup file does not exist.".to_string());
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(src_path), std::fs::canonicalize(db_path))
+        && a == b
+    {
+        return Err("Selected file is already the active database.".to_string());
+    }
+    let clip_count =
+        ClipStore::validate_backup_file(src_path).map_err(|e| format!("Invalid backup DB: {e}"))?;
+    let backup_dir = db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("backups");
+    let safety = store_slot
+        .backup_database(&backup_dir, now_unix_ms() / 1000)
+        .map_err(|e| format!("Failed pre-restore backup: {e}"))?;
+
+    let temp_target = db_path.with_extension("restore-stage.db");
+    std::fs::copy(src_path, &temp_target).map_err(|e| e.to_string())?;
+    let dummy_dir = std::env::temp_dir().join("diptych-restore-tmp");
+    let dummy_path = dummy_dir.join("switching.db");
+    let dummy_opts = StoreOptions {
+        external_blob_threshold_bytes: options.external_blob_threshold_bytes,
+        zstd_threshold_bytes: options.zstd_threshold_bytes,
+        enable_mmap: false,
+    };
+    let dummy = ClipStore::open(&dummy_path, dummy_opts.clone()).map_err(|e| e.to_string())?;
+    // Replaces the active handle so Windows releases locks on `db_path`, `-wal`, and `-shm`.
+    *store_slot = dummy;
+
+    let wal = db_path.with_file_name(format!(
+        "{}-wal",
+        db_path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let shm = db_path.with_file_name(format!(
+        "{}-shm",
+        db_path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let _ = std::fs::remove_file(&wal);
+    let _ = std::fs::remove_file(&shm);
+
+    if let Err(err) = std::fs::rename(&temp_target, db_path) {
+        let _ = std::fs::remove_file(&temp_target);
+        if let Ok(restored) = ClipStore::open(db_path, dummy_opts.clone()) {
+            *store_slot = restored;
+        }
+        let _ = std::fs::remove_dir_all(&dummy_dir);
+        return Err(format!("Could not replace database: {err}"));
+    }
+
+    match ClipStore::open(
+        db_path,
+        StoreOptions {
+            external_blob_threshold_bytes: options.external_blob_threshold_bytes,
+            zstd_threshold_bytes: options.zstd_threshold_bytes,
+            enable_mmap: options.enable_mmap,
+        },
+    ) {
+        Ok(reopened) => {
+            *store_slot = reopened;
+            let _ = std::fs::remove_dir_all(&dummy_dir);
+            let name = src_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("backup.db")
+                .to_string();
+            Ok((clip_count, name))
+        }
+        Err(err) => {
+            let _ = std::fs::copy(&safety, db_path);
+            if let Ok(rolled_back) = ClipStore::open(db_path, dummy_opts) {
+                *store_slot = rolled_back;
+            }
+            let _ = std::fs::remove_dir_all(&dummy_dir);
+            Err(format!("Restored DB failed to open (rolled back): {err}"))
+        }
+    }
 }
 
 fn export_clip_to_downloads(store: &ClipStore, id: ClipId) -> Result<String, String> {
