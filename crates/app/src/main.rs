@@ -254,7 +254,7 @@ fn main() {
         u32::from(VK_OEM_3),
     )
     .err()
-    .map(|_| "Ctrl+` in use by another app — click tray icon to open".to_string());
+    .map(|_| "Ctrl+` in use — click tray".to_string());
 
     let icon = load_app_icon();
     let tooltip = if hotkey_warning.is_some() {

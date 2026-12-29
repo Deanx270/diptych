@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct2D::{
 
 use crate::d2d::{
     D2dResources, TextAlign, TextStyle, colorf, create_bitmap_from_png, d2d_rect, draw_line,
-    draw_text, fill_rect, fill_round, stroke_round,
+    draw_text, fill_rect, fill_round, pop_clip, push_clip, stroke_round,
 };
 use crate::state::{
     FilterChip, POPUP_FOOTER_HEIGHT, POPUP_HEADER_HEIGHT, POPUP_SLOT_GUTTER, POPUP_TEXT_ROW_DOUBLE,
@@ -127,16 +127,17 @@ pub fn render_popup(
     }
 
     let show_slots = state.should_show_slots();
-    draw_line(
-        target,
-        list_rect.left + POPUP_SLOT_GUTTER,
-        list_rect.top,
-        list_rect.left + POPUP_SLOT_GUTTER,
-        list_rect.bottom,
-        palette.border_subtle,
-    );
+    let gutter_x = list_rect.left + POPUP_SLOT_GUTTER;
 
     if state.rows.is_empty() {
+        draw_line(
+            target,
+            gutter_x,
+            list_rect.top,
+            gutter_x,
+            list_rect.bottom,
+            palette.border_subtle,
+        );
         draw_text(
             target,
             res,
@@ -147,64 +148,83 @@ pub fn render_popup(
             palette.text_muted,
         );
     } else {
+        push_clip(target, list_rect);
+        let mut last_bottom = list_rect.top;
+        let mut prev_selected = false;
+
         for (draw_i, (idx, row_rect)) in state.visible_layout(width, height).into_iter().enumerate() {
             let row = &state.rows[idx];
             let selected = idx == state.selected;
-            let clipped_bottom = row_rect.bottom.min(list_rect.bottom);
-            let paint_rect = RectF::new(row_rect.left, row_rect.top, row_rect.right, clipped_bottom);
+            let paint_rect = RectF::new(
+                row_rect.left,
+                row_rect.top,
+                row_rect.right,
+                row_rect.bottom.min(list_rect.bottom),
+            );
+            last_bottom = paint_rect.bottom;
+
             if selected {
-                fill_rect(target, paint_rect, palette.accent_tint);
-                stroke_round(
-                    target,
-                    RectF::new(
-                        paint_rect.left + 1.0,
-                        paint_rect.top + 1.0,
-                        paint_rect.right - 1.0,
-                        paint_rect.bottom - 1.0,
-                    ),
-                    radii::ROW,
-                    1.5,
-                    palette.accent_ring,
+                let sel_rect = RectF::new(
+                    paint_rect.left + 1.0,
+                    paint_rect.top + 1.0,
+                    paint_rect.right - 1.0,
+                    paint_rect.bottom - 1.0,
                 );
-            } else if draw_i > 0 {
+                fill_round(target, sel_rect, radii::ROW, palette.accent_tint);
                 draw_line(
                     target,
-                    row_rect.left + POPUP_SLOT_GUTTER,
+                    gutter_x,
+                    sel_rect.top,
+                    gutter_x,
+                    sel_rect.bottom,
+                    palette.accent_ring.with_alpha(115),
+                );
+                stroke_round(target, sel_rect, radii::ROW, 1.5, palette.accent_ring);
+            } else {
+                if draw_i > 0 && !prev_selected {
+                    draw_line(
+                        target,
+                        gutter_x,
+                        row_rect.top,
+                        row_rect.right,
+                        row_rect.top,
+                        palette.border_subtle,
+                    );
+                }
+                draw_line(
+                    target,
+                    gutter_x,
                     row_rect.top,
-                    row_rect.right,
-                    row_rect.top,
+                    gutter_x,
+                    paint_rect.bottom,
                     palette.border_subtle,
                 );
             }
+            prev_selected = selected;
 
             if show_slots && let Some(slot) = quick_slot_label(idx) {
                 draw_text(
                     target,
                     res,
                     slot,
-                    RectF::new(
-                        row_rect.left,
-                        row_rect.top,
-                        row_rect.left + POPUP_SLOT_GUTTER,
-                        paint_rect.bottom,
-                    ),
+                    RectF::new(row_rect.left, row_rect.top, gutter_x, row_rect.bottom),
                     TextStyle::Meta,
                     TextAlign::Center,
                     if selected {
-                        palette.accent_text
+                        palette.accent_tint_text
                     } else {
                         palette.text_muted
                     },
                 );
             }
 
-            let content_left = row_rect.left + POPUP_SLOT_GUTTER + spacing::SM;
+            let content_left = gutter_x + spacing::SM;
             let content_right = row_rect.right - spacing::SM;
             let content_rect = RectF::new(
                 content_left,
                 row_rect.top + 4.0,
                 content_right,
-                paint_rect.bottom - 4.0,
+                row_rect.bottom - 4.0,
             );
 
             match row.kind {
@@ -276,16 +296,24 @@ pub fn render_popup(
                     );
                 }
                 ClipKind::Text | ClipKind::Files => {
-                    let style = if row_rect.height() >= POPUP_TEXT_ROW_DOUBLE - 1.0 {
-                        TextStyle::BodyWrap
+                    let (style, text_rect) = if row_rect.height() >= POPUP_TEXT_ROW_DOUBLE - 1.0 {
+                        (
+                            TextStyle::BodyWrap,
+                            RectF::new(
+                                content_left,
+                                row_rect.top + 7.0,
+                                content_right,
+                                row_rect.bottom - 7.0,
+                            ),
+                        )
                     } else {
-                        TextStyle::Body
+                        (TextStyle::Body, content_rect)
                     };
                     draw_text(
                         target,
                         res,
                         &row.preview,
-                        content_rect,
+                        text_rect,
                         style,
                         TextAlign::Leading,
                         palette.text_primary,
@@ -293,6 +321,18 @@ pub fn render_popup(
                 }
             }
         }
+
+        if last_bottom < list_rect.bottom {
+            draw_line(
+                target,
+                gutter_x,
+                last_bottom,
+                gutter_x,
+                list_rect.bottom,
+                palette.border_subtle,
+            );
+        }
+        pop_clip(target);
     }
 
     let footer_top = height - POPUP_FOOTER_HEIGHT;
@@ -307,7 +347,7 @@ pub fn render_popup(
         target,
         res,
         hint,
-        RectF::new(spacing::SM + 2.0, footer_top, width - 140.0, height),
+        RectF::new(spacing::SM + 2.0, footer_top, width - 142.0, height),
         TextStyle::Meta,
         TextAlign::Leading,
         palette.text_muted,
