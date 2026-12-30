@@ -6,6 +6,7 @@ pub mod drag;
 pub mod error;
 pub mod hotkey;
 pub mod shell_thumb;
+pub mod shortcut;
 mod uia;
 pub mod window;
 
@@ -23,6 +24,7 @@ pub use hotkey::{
     HotkeySpec, format_hotkey, format_modifier_prefix, parse_global_hotkey, parse_key_combo,
 };
 pub use shell_thumb::shell_thumbnail_bgra;
+pub use shortcut::{has_start_menu_shortcut, set_start_menu_shortcut, start_menu_shortcut_path};
 pub use window::{
     PopupAnchorMode, SingleInstanceGuard, TrayIcon, WindowHandle, add_clipboard_listener,
     caret_or_cursor_point, clamp_window_to_monitor, from_wide_null, is_local_fixed_drive,
