@@ -13,12 +13,13 @@ use crate::d2d::{
 use crate::diff::DiffKind;
 use crate::state::{
     COMPARE_HEADER_HEIGHT, COMPARE_LINE_HEIGHT, CompareState, FilterChip, HotkeySlot,
-    POPUP_FOOTER_HEIGHT, POPUP_GROUP_BAR_HEIGHT, POPUP_HEADER_HEIGHT, POPUP_SLOT_GUTTER,
-    POPUP_TEXT_ROW_DOUBLE, PROPERTIES_FOOTER_HEIGHT, PROPERTIES_HEADER_HEIGHT, PopupHit,
-    PopupState, PreviewContent, PropertiesHit, PropertiesState, RectF, SETTINGS_FOOTER_HEIGHT,
-    SETTINGS_HEADER_HEIGHT, SETTINGS_TAB_HEIGHT, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT,
-    STORAGE_FOOTER_HEIGHT, STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, SettingsField, SettingsHit,
-    SettingsState, SettingsTab, StorageChip, StorageHit, StorageState, TYPES_VISIBLE_ROWS,
+    PER_APP_PRESETS, PER_APP_VISIBLE_ROWS, POPUP_FOOTER_HEIGHT, POPUP_GROUP_BAR_HEIGHT,
+    POPUP_HEADER_HEIGHT, POPUP_KEY_LABELS, POPUP_SLOT_GUTTER, POPUP_TEXT_ROW_DOUBLE,
+    PROPERTIES_FOOTER_HEIGHT, PROPERTIES_HEADER_HEIGHT, PopupHit, PopupState, PreviewContent,
+    PropertiesHit, PropertiesState, RectF, SETTINGS_FOOTER_HEIGHT, SETTINGS_HEADER_HEIGHT,
+    SETTINGS_TAB_HEIGHT, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT, STORAGE_FOOTER_HEIGHT,
+    STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, SettingsField, SettingsHit, SettingsState,
+    SettingsTab, ShortcutsPage, StorageChip, StorageHit, StorageState, TYPES_VISIBLE_ROWS,
     popup_chip_rects, popup_list_rect_for, popup_paste_button_rect, popup_preview_rect,
     popup_preview_toggle_rect, popup_search_clear_rect, popup_search_rect, popup_storage_link_rect,
     properties_cancel_rect, properties_group_rect, properties_pin_rect, properties_save_paste_rect,
@@ -28,8 +29,12 @@ use crate::state::{
     settings_db_browse_rect, settings_db_path_rect, settings_db_reset_rect, settings_excluded_rect,
     settings_font_family_rect, settings_font_reset_rect, settings_font_size_rect,
     settings_included_rect, settings_last_ten_check_rect, settings_max_age_rect,
-    settings_max_bytes_rect, settings_max_clips_rect, settings_placement_rects, settings_save_rect,
-    settings_shortcut_slots, settings_stats_refresh_rect, settings_stats_reset_trip_rect,
+    settings_max_bytes_rect, settings_max_clips_rect, settings_per_app_add_rect,
+    settings_per_app_combo_rect, settings_per_app_exe_rect, settings_per_app_open_rect,
+    settings_per_app_preset_rects, settings_per_app_remove_rects, settings_placement_rects,
+    settings_popup_key_slots, settings_popup_keys_check_rect, settings_popup_keys_open_rect,
+    settings_popup_keys_reset_rect, settings_save_rect, settings_shortcut_slots,
+    settings_stats_refresh_rect, settings_stats_reset_trip_rect, settings_subpage_back_rect,
     settings_tab_rects, settings_theme_rects, settings_toggle_rect, storage_age_rect,
     storage_chip_rects, storage_delete_button_rect, storage_search_clear_rect, storage_search_rect,
     storage_select_visible_rect, storage_sort_rect, storage_undo_button_rect,
@@ -2026,6 +2031,22 @@ fn render_settings_shortcuts(
     state: &SettingsState,
     width: f32,
 ) {
+    match state.shortcuts_page {
+        ShortcutsPage::Main => render_settings_shortcuts_main(target, res, palette, state, width),
+        ShortcutsPage::PerAppPaste => render_settings_per_app_paste(target, res, palette, state, width),
+        ShortcutsPage::QuickPasteKeys => {
+            render_settings_quick_paste_keys(target, res, palette, state, width)
+        }
+    }
+}
+
+fn render_settings_shortcuts_main(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &SettingsState,
+    width: f32,
+) {
     let mid = width * 0.5;
     let labels = [
         ("Open Diptych", spacing::LG, 98.0),
@@ -2119,12 +2140,61 @@ fn render_settings_shortcuts(
         draw_hotkey_slot_control(target, res, palette, state, slot, box_rect, win_rect);
     }
 
+    let pa_rect = settings_per_app_open_rect();
+    let pa_label = if state.per_app_entries.is_empty() {
+        "Per-App Paste...".to_string()
+    } else {
+        format!("Per-App Paste ({})...", state.per_app_entries.len())
+    };
+    fill_round(
+        target,
+        pa_rect,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::OpenPerAppPaste) {
+            palette.bg_hover
+        } else {
+            palette.bg_elevated
+        },
+    );
+    stroke_round(target, pa_rect, radii::BUTTON, 1.0, palette.border_strong);
+    draw_text(
+        target,
+        res,
+        &pa_label,
+        pa_rect,
+        TextStyle::Meta,
+        TextAlign::Center,
+        palette.text_primary,
+    );
+
+    let pk_rect = settings_popup_keys_open_rect();
+    fill_round(
+        target,
+        pk_rect,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::OpenQuickPasteKeys) {
+            palette.bg_hover
+        } else {
+            palette.bg_elevated
+        },
+    );
+    stroke_round(target, pk_rect, radii::BUTTON, 1.0, palette.border_strong);
+    draw_text(
+        target,
+        res,
+        "Popup Keys...",
+        pk_rect,
+        TextStyle::Meta,
+        TextAlign::Center,
+        palette.text_primary,
+    );
+
     if let Some(err) = &state.hotkey_error {
         draw_text(
             target,
             res,
             err,
-            RectF::new(spacing::LG, 456.0, width - spacing::LG, 502.0),
+            RectF::new(spacing::LG, 486.0, width - spacing::LG, 506.0),
             TextStyle::Meta,
             TextAlign::Leading,
             palette.danger,
@@ -2133,13 +2203,415 @@ fn render_settings_shortcuts(
         draw_text(
             target,
             res,
-            "Check Win to include the Windows key without opening Start. Per-app paste: [per_app_paste] in config.toml.",
-            RectF::new(spacing::LG, 456.0, width - spacing::LG, 502.0),
+            "Check Win to include the Windows key without opening Start.",
+            RectF::new(spacing::LG, 486.0, width - spacing::LG, 506.0),
             TextStyle::Meta,
             TextAlign::Leading,
             palette.text_muted,
         );
     }
+}
+
+fn draw_settings_key_box(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &SettingsState,
+    slot: HotkeySlot,
+    box_rect: RectF,
+    placeholder: &str,
+) {
+    let recording = state.recording_slot == Some(slot);
+    let hovered = state.hovered == Some(SettingsHit::HotkeySlot(slot));
+    fill_round(
+        target,
+        box_rect,
+        radii::BUTTON,
+        if recording {
+            palette.accent_tint
+        } else if hovered {
+            palette.bg_hover
+        } else if palette.is_dark {
+            palette.bg_sunken
+        } else {
+            palette.bg_elevated
+        },
+    );
+    stroke_round(
+        target,
+        box_rect,
+        radii::BUTTON,
+        if recording { 1.5 } else { 1.0 },
+        if recording {
+            palette.accent_ring
+        } else if hovered {
+            palette.text_secondary
+        } else {
+            palette.border_strong
+        },
+    );
+    let raw = state.slot_value(slot);
+    let (label, color) = if recording {
+        (state.recording_live_label.as_str(), palette.accent_tint_text)
+    } else if raw.is_empty() {
+        (placeholder, palette.text_muted)
+    } else {
+        (raw, palette.text_primary)
+    };
+    draw_text(
+        target,
+        res,
+        label,
+        RectF::new(box_rect.left + 6.0, box_rect.top, box_rect.right - 6.0, box_rect.bottom),
+        TextStyle::Meta,
+        TextAlign::Center,
+        color,
+    );
+}
+
+fn render_settings_per_app_paste(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &SettingsState,
+    width: f32,
+) {
+    let back = settings_subpage_back_rect();
+    fill_round(
+        target,
+        back,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::BackToShortcuts) {
+            palette.bg_hover
+        } else {
+            palette.bg_elevated
+        },
+    );
+    stroke_round(target, back, radii::BUTTON, 1.0, palette.border_strong);
+    draw_text(
+        target,
+        res,
+        "← Back",
+        back,
+        TextStyle::Meta,
+        TextAlign::Center,
+        palette.text_primary,
+    );
+    draw_text(
+        target,
+        res,
+        "Per-App Paste Overrides",
+        RectF::new(back.right + 12.0, 96.0, width - spacing::LG, 122.0),
+        TextStyle::Title,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    draw_text(
+        target,
+        res,
+        "Send a custom paste shortcut when pasting into specific apps (default is Ctrl+V).",
+        RectF::new(spacing::LG, 128.0, width - spacing::LG, 146.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_secondary,
+    );
+
+    let exe_rect = settings_per_app_exe_rect(width);
+    let combo_rect = settings_per_app_combo_rect(width);
+    let add_rect = settings_per_app_add_rect(width);
+    draw_text(
+        target,
+        res,
+        "Executable name",
+        RectF::new(exe_rect.left, 155.0, exe_rect.right, 171.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_secondary,
+    );
+    draw_text(
+        target,
+        res,
+        "Paste shortcut (click to record)",
+        RectF::new(combo_rect.left, 155.0, combo_rect.right, 171.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_secondary,
+    );
+    draw_settings_text_input(
+        target,
+        res,
+        palette,
+        exe_rect,
+        &state.per_app_exe_draft,
+        "e.g. WindowsTerminal.exe",
+        "Type exe name...",
+        state.active_field == Some(SettingsField::PerAppExe),
+        state.caret_visible,
+    );
+    draw_settings_key_box(
+        target,
+        res,
+        palette,
+        state,
+        HotkeySlot::PerAppDraft,
+        combo_rect,
+        "Click to record...",
+    );
+    fill_round(
+        target,
+        add_rect,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::AddPerAppPaste) {
+            palette.accent_hover
+        } else {
+            palette.accent_solid
+        },
+    );
+    draw_text(
+        target,
+        res,
+        "Add / Update",
+        add_rect,
+        TextStyle::Meta,
+        TextAlign::Center,
+        palette.on_accent,
+    );
+
+    draw_text(
+        target,
+        res,
+        "Presets:",
+        RectF::new(spacing::LG, 211.0, spacing::LG + 54.0, 233.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_muted,
+    );
+    for (idx, rect) in settings_per_app_preset_rects() {
+        let (exe, _) = PER_APP_PRESETS[idx];
+        fill_round(
+            target,
+            rect,
+            rect.height() * 0.5,
+            if state.hovered == Some(SettingsHit::ApplyPerAppPreset(idx)) {
+                palette.accent_tint
+            } else {
+                palette.bg_elevated
+            },
+        );
+        stroke_round(target, rect, rect.height() * 0.5, 1.0, palette.border_subtle);
+        draw_text(
+            target,
+            res,
+            exe,
+            RectF::new(rect.left + 6.0, rect.top, rect.right - 6.0, rect.bottom),
+            TextStyle::Meta,
+            TextAlign::Center,
+            palette.accent_text,
+        );
+    }
+
+    let list_box = RectF::new(spacing::LG, 244.0, width - spacing::LG, 470.0);
+    fill_round(target, list_box, radii::WELL, palette.bg_sunken);
+    stroke_round(target, list_box, radii::WELL, 1.0, palette.border_subtle);
+    if state.per_app_entries.is_empty() {
+        draw_text(
+            target,
+            res,
+            "No per-app overrides yet — pick a preset above or enter an executable name.",
+            list_box,
+            TextStyle::Meta,
+            TextAlign::Center,
+            palette.text_muted,
+        );
+    } else {
+        for (i, rem_rect) in settings_per_app_remove_rects(width, state.per_app_entries.len()) {
+            let (exe, combo) = &state.per_app_entries[i];
+            let top = 250.0 + i as f32 * 30.0;
+            draw_text(
+                target,
+                res,
+                exe,
+                RectF::new(spacing::LG + 12.0, top, width * 0.54, top + 28.0),
+                TextStyle::Body,
+                TextAlign::Leading,
+                palette.text_primary,
+            );
+            draw_text(
+                target,
+                res,
+                combo,
+                RectF::new(width * 0.54 + 8.0, top, rem_rect.left - 12.0, top + 28.0),
+                TextStyle::Meta,
+                TextAlign::Trailing,
+                palette.accent_text,
+            );
+            fill_round(
+                target,
+                rem_rect,
+                radii::BUTTON,
+                if state.hovered == Some(SettingsHit::RemovePerAppPaste(i)) {
+                    palette.danger_tint
+                } else {
+                    palette.bg_elevated
+                },
+            );
+            stroke_round(target, rem_rect, radii::BUTTON, 1.0, palette.border_subtle);
+            draw_text(
+                target,
+                res,
+                "×",
+                rem_rect,
+                TextStyle::Meta,
+                TextAlign::Center,
+                palette.danger,
+            );
+        }
+    }
+
+    let (hint, color) = if let Some(err) = &state.hotkey_error {
+        (err.as_str(), palette.danger)
+    } else if state.per_app_entries.len() > PER_APP_VISIBLE_ROWS {
+        (
+            "Showing first 7 overrides — click Save to persist changes to config.toml.",
+            palette.text_muted,
+        )
+    } else {
+        (
+            "Matching is case-insensitive on executable filename. Click Save to apply.",
+            palette.text_muted,
+        )
+    };
+    draw_text(
+        target,
+        res,
+        hint,
+        RectF::new(spacing::LG, 478.0, width - spacing::LG, 504.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        color,
+    );
+}
+
+fn render_settings_quick_paste_keys(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &SettingsState,
+    width: f32,
+) {
+    let back = settings_subpage_back_rect();
+    fill_round(
+        target,
+        back,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::BackToShortcuts) {
+            palette.bg_hover
+        } else {
+            palette.bg_elevated
+        },
+    );
+    stroke_round(target, back, radii::BUTTON, 1.0, palette.border_strong);
+    draw_text(
+        target,
+        res,
+        "← Back",
+        back,
+        TextStyle::Meta,
+        TextAlign::Center,
+        palette.text_primary,
+    );
+    draw_text(
+        target,
+        res,
+        "Popup Keyboard Shortcuts",
+        RectF::new(back.right + 12.0, 96.0, width - 140.0, 122.0),
+        TextStyle::Title,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    let reset = settings_popup_keys_reset_rect(width);
+    fill_round(
+        target,
+        reset,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::ResetQuickPasteKeys) {
+            palette.bg_hover
+        } else {
+            palette.bg_elevated
+        },
+    );
+    stroke_round(target, reset, radii::BUTTON, 1.0, palette.border_strong);
+    draw_text(
+        target,
+        res,
+        "Reset Defaults",
+        reset,
+        TextStyle::Meta,
+        TextAlign::Center,
+        palette.text_primary,
+    );
+
+    draw_settings_checkbox(
+        target,
+        res,
+        palette,
+        settings_popup_keys_check_rect(0, width),
+        state.show_slot_numbers,
+        state.hovered == Some(SettingsHit::ToggleShowSlotNumbers),
+        "Show 1–9, 0 slot numbers",
+        true,
+    );
+    draw_settings_checkbox(
+        target,
+        res,
+        palette,
+        settings_popup_keys_check_rect(1, width),
+        state.enable_ctrl_num_paste,
+        state.hovered == Some(SettingsHit::ToggleEnableCtrlNumPaste),
+        "Enable Ctrl+1..0 quick paste",
+        true,
+    );
+
+    let mid = width * 0.5;
+    for (idx, box_rect) in settings_popup_key_slots(width) {
+        let col_start = if idx < 9 { spacing::LG } else { mid + 8.0 };
+        draw_text(
+            target,
+            res,
+            POPUP_KEY_LABELS[idx],
+            RectF::new(col_start, box_rect.top, col_start + 110.0, box_rect.bottom),
+            TextStyle::Meta,
+            TextAlign::Leading,
+            palette.text_primary,
+        );
+        draw_settings_key_box(
+            target,
+            res,
+            palette,
+            state,
+            HotkeySlot::PopupKey(idx),
+            box_rect,
+            "Unbound",
+        );
+    }
+
+    let (hint, color) = if let Some(err) = &state.hotkey_error {
+        (err.as_str(), palette.danger)
+    } else {
+        (
+            "Click any box to rebind (Del clears). Arrows, Enter, Esc, and Backspace stay reserved for navigation.",
+            palette.text_muted,
+        )
+    };
+    draw_text(
+        target,
+        res,
+        hint,
+        RectF::new(spacing::LG, 448.0, width - spacing::LG, 496.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        color,
+    );
 }
 
 fn render_settings_copy_buffers(
@@ -2685,8 +3157,8 @@ fn render_settings_stats_about(
     draw_text(
         target,
         res,
-        &format!("Database: {}", state.active_db_path),
-        RectF::new(spacing::LG + 12.0, 444.0, width - spacing::LG - 12.0, 464.0),
+        "Database:",
+        RectF::new(spacing::LG + 12.0, 444.0, spacing::LG + 74.0, 464.0),
         TextStyle::Meta,
         TextAlign::Leading,
         palette.text_muted,
@@ -2694,8 +3166,26 @@ fn render_settings_stats_about(
     draw_text(
         target,
         res,
-        &format!("Config:   {}", state.config_path),
-        RectF::new(spacing::LG + 12.0, 466.0, width - spacing::LG - 12.0, 488.0),
+        &state.active_db_path,
+        RectF::new(spacing::LG + 78.0, 444.0, width - spacing::LG - 12.0, 464.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_muted,
+    );
+    draw_text(
+        target,
+        res,
+        "Config:",
+        RectF::new(spacing::LG + 12.0, 466.0, spacing::LG + 74.0, 488.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_muted,
+    );
+    draw_text(
+        target,
+        res,
+        &state.config_path,
+        RectF::new(spacing::LG + 78.0, 466.0, width - spacing::LG - 12.0, 488.0),
         TextStyle::Meta,
         TextAlign::Leading,
         palette.text_muted,

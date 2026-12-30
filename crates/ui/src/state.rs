@@ -324,6 +324,7 @@ pub struct PopupState {
     pub preview_rtf: Option<String>,
     pub preview_img_dims: Option<(u32, u32)>,
     pub preview_formats: Vec<String>,
+    pub hide_slot_numbers: bool,
     pub show_pasted_indicator: bool,
     pub status_hint: Option<String>,
 }
@@ -503,7 +504,7 @@ impl PopupState {
 
     #[must_use]
     pub fn should_show_slots(&self) -> bool {
-        self.chip == FilterChip::All && self.query.trim().is_empty()
+        !self.hide_slot_numbers && self.chip == FilterChip::All && self.query.trim().is_empty()
     }
 
     #[must_use]
@@ -1548,6 +1549,64 @@ pub const FONT_FAMILY_PRESETS: [&str; 8] = [
 ];
 pub const FONT_SIZE_PRESETS: [f32; 5] = [12.0, 13.0, 14.0, 15.0, 16.0];
 pub const TYPES_VISIBLE_ROWS: usize = 8;
+pub const PER_APP_VISIBLE_ROWS: usize = 7;
+pub const POPUP_KEY_COUNT: usize = 18;
+
+pub const PER_APP_PRESETS: [(&str, &str); 3] = [
+    ("WindowsTerminal.exe", "Ctrl+Shift+V"),
+    ("cmd.exe", "Shift+Insert"),
+    ("powershell.exe", "Ctrl+Shift+V"),
+];
+
+pub const POPUP_KEY_LABELS: [&str; POPUP_KEY_COUNT] = [
+    "Toggle Preview",
+    "Paste Plain",
+    "Special Paste",
+    "Paste Format",
+    "Compare Clips",
+    "Properties / Edit",
+    "Groups Strip",
+    "Move to Group",
+    "New Group (Sel)",
+    "New Group",
+    "Pin / Unpin",
+    "Export Clip",
+    "Copy Only",
+    "Select All",
+    "Undo Delete",
+    "Delete Clip",
+    "Keep on Top",
+    "Storage Manager",
+];
+
+pub const DEFAULT_POPUP_KEYS: [&str; POPUP_KEY_COUNT] = [
+    "F3",
+    "Shift+Enter",
+    "Alt+P",
+    "Alt+F",
+    "Alt+D",
+    "Alt+Enter",
+    "Ctrl+G",
+    "Ctrl+M",
+    "F7",
+    "Ctrl+F7",
+    "Ctrl+P",
+    "Ctrl+S",
+    "Ctrl+C",
+    "Ctrl+A",
+    "Ctrl+Z",
+    "Delete",
+    "Ctrl+Space",
+    "",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShortcutsPage {
+    #[default]
+    Main,
+    PerAppPaste,
+    QuickPasteKeys,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -1591,6 +1650,8 @@ pub enum HotkeySlot {
     BufferCopy(usize),
     BufferPaste(usize),
     BufferCut(usize),
+    PerAppDraft,
+    PopupKey(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1598,6 +1659,7 @@ pub enum SettingsField {
     IncludedApps,
     ExcludedApps,
     CustomFormat,
+    PerAppExe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1637,6 +1699,16 @@ pub enum SettingsHit {
     ToggleLastTenSendPaste,
     ToggleLastTenUpdateOrder,
     ToggleLastTenUseGroup,
+    OpenPerAppPaste,
+    OpenQuickPasteKeys,
+    BackToShortcuts,
+    PerAppExeInput,
+    AddPerAppPaste,
+    RemovePerAppPaste(usize),
+    ApplyPerAppPreset(usize),
+    ToggleShowSlotNumbers,
+    ToggleEnableCtrlNumPaste,
+    ResetQuickPasteKeys,
     CycleMaxClips,
     CycleMaxBytes,
     CycleMaxAge,
@@ -1661,6 +1733,7 @@ pub enum SettingsHit {
 #[derive(Debug, Clone, Default)]
 pub struct SettingsState {
     pub active_tab: SettingsTab,
+    pub shortcuts_page: ShortcutsPage,
     pub hotkey_label: String,
     pub extra_activate_hotkeys: [String; 2],
     pub text_only_paste_hotkey: String,
@@ -1670,6 +1743,12 @@ pub struct SettingsState {
     pub last_ten_send_paste: bool,
     pub last_ten_update_order: bool,
     pub last_ten_use_active_group: bool,
+    pub per_app_entries: Vec<(String, String)>,
+    pub per_app_exe_draft: String,
+    pub per_app_combo_draft: String,
+    pub popup_keys: [String; POPUP_KEY_COUNT],
+    pub show_slot_numbers: bool,
+    pub enable_ctrl_num_paste: bool,
     pub buffer_hotkeys: [[String; 3]; 3],
     pub buffer_filled: [bool; 3],
     pub recording_slot: Option<HotkeySlot>,
@@ -1741,6 +1820,8 @@ impl SettingsState {
                 .buffer_hotkeys
                 .get(b)
                 .map_or("", |arr| arr[2].as_str()),
+            HotkeySlot::PerAppDraft => &self.per_app_combo_draft,
+            HotkeySlot::PopupKey(i) => self.popup_keys.get(i).map_or("", String::as_str),
         }
     }
 
@@ -1775,7 +1856,40 @@ impl SettingsState {
                     arr[2] = value;
                 }
             }
+            HotkeySlot::PerAppDraft => self.per_app_combo_draft = value,
+            HotkeySlot::PopupKey(i) => {
+                if let Some(s) = self.popup_keys.get_mut(i) {
+                    *s = value;
+                }
+            }
         }
+    }
+
+    pub fn upsert_per_app_paste(&mut self, exe: &str, combo: &str) -> bool {
+        let exe = exe.trim();
+        let combo = combo.trim();
+        if exe.is_empty() || combo.is_empty() {
+            return false;
+        }
+        if let Some(existing) = self
+            .per_app_entries
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(exe))
+        {
+            existing.0 = exe.to_string();
+            existing.1 = combo.to_string();
+        } else {
+            self.per_app_entries.push((exe.to_string(), combo.to_string()));
+        }
+        self.per_app_entries
+            .sort_by_key(|(k, _)| k.to_ascii_lowercase());
+        true
+    }
+
+    pub fn reset_popup_keys(&mut self) {
+        self.popup_keys = std::array::from_fn(|i| DEFAULT_POPUP_KEYS[i].to_string());
+        self.show_slot_numbers = true;
+        self.enable_ctrl_num_paste = true;
     }
 
     #[must_use]
@@ -1980,26 +2094,88 @@ impl SettingsState {
                     return Some(SettingsHit::ExcludedAppsInput);
                 }
             }
-            SettingsTab::Shortcuts => {
-                for (slot, box_rect, win_rect) in settings_shortcut_slots(width) {
-                    if box_rect.contains(x, y) {
-                        return Some(SettingsHit::HotkeySlot(slot));
+            SettingsTab::Shortcuts => match self.shortcuts_page {
+                ShortcutsPage::Main => {
+                    for (slot, box_rect, win_rect) in settings_shortcut_slots(width) {
+                        if box_rect.contains(x, y) {
+                            return Some(SettingsHit::HotkeySlot(slot));
+                        }
+                        if win_rect.contains(x, y) {
+                            return Some(SettingsHit::HotkeyWin(slot));
+                        }
                     }
-                    if win_rect.contains(x, y) {
-                        return Some(SettingsHit::HotkeyWin(slot));
+                    let checks = [
+                        (
+                            settings_last_ten_check_rect(0, width),
+                            SettingsHit::ToggleLastTenSendPaste,
+                        ),
+                        (
+                            settings_last_ten_check_rect(1, width),
+                            SettingsHit::ToggleLastTenUpdateOrder,
+                        ),
+                        (
+                            settings_last_ten_check_rect(2, width),
+                            SettingsHit::ToggleLastTenUseGroup,
+                        ),
+                    ];
+                    for (rect, hit) in checks {
+                        if rect.contains(x, y) {
+                            return Some(hit);
+                        }
+                    }
+                    if settings_per_app_open_rect().contains(x, y) {
+                        return Some(SettingsHit::OpenPerAppPaste);
+                    }
+                    if settings_popup_keys_open_rect().contains(x, y) {
+                        return Some(SettingsHit::OpenQuickPasteKeys);
                     }
                 }
-                let checks = [
-                    (settings_last_ten_check_rect(0, width), SettingsHit::ToggleLastTenSendPaste),
-                    (settings_last_ten_check_rect(1, width), SettingsHit::ToggleLastTenUpdateOrder),
-                    (settings_last_ten_check_rect(2, width), SettingsHit::ToggleLastTenUseGroup),
-                ];
-                for (rect, hit) in checks {
-                    if rect.contains(x, y) {
-                        return Some(hit);
+                ShortcutsPage::PerAppPaste => {
+                    if settings_subpage_back_rect().contains(x, y) {
+                        return Some(SettingsHit::BackToShortcuts);
+                    }
+                    if settings_per_app_exe_rect(width).contains(x, y) {
+                        return Some(SettingsHit::PerAppExeInput);
+                    }
+                    if settings_per_app_combo_rect(width).contains(x, y) {
+                        return Some(SettingsHit::HotkeySlot(HotkeySlot::PerAppDraft));
+                    }
+                    if settings_per_app_add_rect(width).contains(x, y) {
+                        return Some(SettingsHit::AddPerAppPaste);
+                    }
+                    for (idx, rect) in settings_per_app_preset_rects() {
+                        if rect.contains(x, y) {
+                            return Some(SettingsHit::ApplyPerAppPreset(idx));
+                        }
+                    }
+                    for (idx, rect) in
+                        settings_per_app_remove_rects(width, self.per_app_entries.len())
+                    {
+                        if rect.contains(x, y) {
+                            return Some(SettingsHit::RemovePerAppPaste(idx));
+                        }
                     }
                 }
-            }
+                ShortcutsPage::QuickPasteKeys => {
+                    if settings_subpage_back_rect().contains(x, y) {
+                        return Some(SettingsHit::BackToShortcuts);
+                    }
+                    if settings_popup_keys_reset_rect(width).contains(x, y) {
+                        return Some(SettingsHit::ResetQuickPasteKeys);
+                    }
+                    if settings_popup_keys_check_rect(0, width).contains(x, y) {
+                        return Some(SettingsHit::ToggleShowSlotNumbers);
+                    }
+                    if settings_popup_keys_check_rect(1, width).contains(x, y) {
+                        return Some(SettingsHit::ToggleEnableCtrlNumPaste);
+                    }
+                    for (idx, rect) in settings_popup_key_slots(width) {
+                        if rect.contains(x, y) {
+                            return Some(SettingsHit::HotkeySlot(HotkeySlot::PopupKey(idx)));
+                        }
+                    }
+                }
+            },
             SettingsTab::CopyBuffers => {
                 for (slot, box_rect, win_rect) in settings_buffer_slots(width) {
                     if box_rect.contains(x, y) {
@@ -2234,6 +2410,101 @@ pub fn settings_stats_refresh_rect(width: f32) -> RectF {
 #[must_use]
 pub fn settings_stats_reset_trip_rect(width: f32) -> RectF {
     RectF::new(width - spacing::LG - 98.0, 242.0, width - spacing::LG - 10.0, 266.0)
+}
+
+#[must_use]
+pub fn settings_per_app_open_rect() -> RectF {
+    RectF::new(spacing::LG, 452.0, spacing::LG + 174.0, 480.0)
+}
+
+#[must_use]
+pub fn settings_popup_keys_open_rect() -> RectF {
+    RectF::new(spacing::LG + 184.0, 452.0, spacing::LG + 322.0, 480.0)
+}
+
+#[must_use]
+pub fn settings_subpage_back_rect() -> RectF {
+    RectF::new(spacing::LG, 96.0, spacing::LG + 72.0, 122.0)
+}
+
+#[must_use]
+pub fn settings_per_app_exe_rect(width: f32) -> RectF {
+    let right = (width - spacing::LG).max(400.0);
+    let combo_left = (right - 98.0 - 8.0 - 208.0).max(220.0);
+    RectF::new(spacing::LG, 174.0, combo_left - 8.0, 202.0)
+}
+
+#[must_use]
+pub fn settings_per_app_combo_rect(width: f32) -> RectF {
+    let add = settings_per_app_add_rect(width);
+    let left = (add.left - 8.0 - 208.0).max(220.0);
+    RectF::new(left, 174.0, add.left - 8.0, 202.0)
+}
+
+#[must_use]
+pub fn settings_per_app_add_rect(width: f32) -> RectF {
+    let right = (width - spacing::LG).max(400.0);
+    RectF::new(right - 98.0, 174.0, right, 202.0)
+}
+
+#[must_use]
+pub fn settings_per_app_preset_rects() -> [(usize, RectF); 3] {
+    let mut x = spacing::LG + 56.0;
+    let widths = [140.0, 68.0, 110.0];
+    let mut i = 0usize;
+    widths.map(|w| {
+        let idx = i;
+        i += 1;
+        let rect = RectF::new(x, 211.0, x + w, 233.0);
+        x += w + 6.0;
+        (idx, rect)
+    })
+}
+
+#[must_use]
+pub fn settings_per_app_remove_rects(width: f32, count: usize) -> Vec<(usize, RectF)> {
+    let right = width - spacing::LG - 10.0;
+    (0..count.min(PER_APP_VISIBLE_ROWS))
+        .map(|i| {
+            let top = 250.0 + i as f32 * 30.0;
+            (i, RectF::new(right - 28.0, top + 2.0, right, top + 26.0))
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn settings_popup_keys_reset_rect(width: f32) -> RectF {
+    RectF::new(width - spacing::LG - 112.0, 96.0, width - spacing::LG, 122.0)
+}
+
+#[must_use]
+pub fn settings_popup_keys_check_rect(index: usize, width: f32) -> RectF {
+    let mid = width * 0.5;
+    if index == 0 {
+        RectF::new(spacing::LG, 129.0, mid - 8.0, 151.0)
+    } else {
+        RectF::new(mid + 8.0, 129.0, width - spacing::LG, 151.0)
+    }
+}
+
+/// Returns `(action_index, hotkey_box_rect)` for the 18 Popup Keyboard actions (9×2 grid).
+#[must_use]
+pub fn settings_popup_key_slots(width: f32) -> Vec<(usize, RectF)> {
+    let mid = width * 0.5;
+    let col_left_end = mid - 8.0;
+    let col_right_start = mid + 8.0;
+    let mut out = Vec::with_capacity(POPUP_KEY_COUNT);
+    for idx in 0..POPUP_KEY_COUNT {
+        let (col_start, col_end, row) = if idx < 9 {
+            (spacing::LG, col_left_end, idx)
+        } else {
+            (col_right_start, width - spacing::LG, idx - 9)
+        };
+        let top = 158.0 + row as f32 * 31.0;
+        let box_rect = RectF::new(col_start + 114.0, top, col_end, top + 25.0);
+        out.push((idx, box_rect));
+    }
+    out
 }
 
 #[must_use]
@@ -2549,6 +2820,30 @@ mod tests {
         assert_eq!(
             s.hit_test(SETTINGS_WIDTH, SETTINGS_HEIGHT, reset_r.left + 6.0, reset_r.top + 6.0),
             Some(SettingsHit::ResetTripOdometer)
+        );
+
+        s.active_tab = SettingsTab::Shortcuts;
+        let pa_btn = settings_per_app_open_rect();
+        assert_eq!(
+            s.hit_test(SETTINGS_WIDTH, SETTINGS_HEIGHT, pa_btn.left + 6.0, pa_btn.top + 6.0),
+            Some(SettingsHit::OpenPerAppPaste)
+        );
+        s.shortcuts_page = ShortcutsPage::PerAppPaste;
+        assert!(s.upsert_per_app_paste("WindowsTerminal.exe", "Ctrl+Shift+V"));
+        assert!(s.upsert_per_app_paste("windowsterminal.exe", "Shift+Insert"));
+        assert_eq!(s.per_app_entries.len(), 1);
+        assert_eq!(s.per_app_entries[0].1, "Shift+Insert");
+
+        s.shortcuts_page = ShortcutsPage::QuickPasteKeys;
+        s.reset_popup_keys();
+        assert_eq!(s.popup_keys[0], "F3");
+        assert!(s.show_slot_numbers && s.enable_ctrl_num_paste);
+        let pk_slots = settings_popup_key_slots(SETTINGS_WIDTH);
+        assert_eq!(pk_slots.len(), POPUP_KEY_COUNT);
+        let (_, slot_r) = pk_slots[0];
+        assert_eq!(
+            s.hit_test(SETTINGS_WIDTH, SETTINGS_HEIGHT, slot_r.left + 6.0, slot_r.top + 6.0),
+            Some(SettingsHit::HotkeySlot(HotkeySlot::PopupKey(0)))
         );
     }
 
