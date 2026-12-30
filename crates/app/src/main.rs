@@ -17,9 +17,9 @@ use diptych_platform_win32::{
     HotkeySpec, OleGuard, PopupAnchorMode, RegisteredFormats, SingleInstanceGuard, TrayIcon,
     WindowHandle, accept_file_drops, add_clipboard_listener, build_hdrop_bytes,
     clamp_window_to_monitor, drag_threshold, extract_dropped_files, flush_ole_clipboard,
-    format_hotkey, format_modifier_prefix, is_system_dark_mode, parse_global_hotkey,
-    parse_key_combo, pick_open_file, position_popup_with_previous, process_name_for_hwnd,
-    read_clipboard_clip, register_global_hotkey, register_taskbar_created_msg,
+    format_hotkey, format_modifier_prefix, is_system_dark_mode, list_current_clipboard_formats,
+    parse_global_hotkey, parse_key_combo, pick_folder, pick_open_file,
+    position_popup_with_previous, process_name_for_hwnd, read_clipboard_clip, register_global_hotkey, register_taskbar_created_msg,
     remove_clipboard_listener, resolve_write_format_id, restore_foreground, send_ctrl_v,
     send_key_combo, set_autostart, set_window_opacity, start_ole_drag, to_wide_null,
     trim_working_set, unregister_global_hotkey, write_clipboard_formats,
@@ -358,7 +358,10 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let d2d = match D2dResources::new() {
+    let d2d = match D2dResources::new_with_font(
+        config.popup_font_family.as_deref(),
+        config.popup_font_size,
+    ) {
         Ok(d) => d,
         Err(err) => {
             eprintln!("failed to initialize Direct2D: {err}");
@@ -891,6 +894,13 @@ fn open_settings(state: &mut AppState) {
     } else {
         format_excluded_apps(&state.config.included_apps)
     };
+    let active_db_path = state
+        .config
+        .resolve_db_path(&state.config_path)
+        .display()
+        .to_string();
+    let live_clipboard_formats =
+        list_current_clipboard_formats(state.msg_hwnd, state.registered);
     state.settings = SettingsState {
         active_tab,
         hotkey_label: state.active_hotkey.label.clone(),
@@ -910,6 +920,12 @@ fn open_settings(state: &mut AppState) {
         hotkey_error: state.hotkey_warning.clone(),
         theme: state.theme_mode,
         placement: state.config.placement.into(),
+        font_family: state
+            .config
+            .popup_font_family
+            .clone()
+            .unwrap_or_else(|| "Segoe UI".to_string()),
+        font_size: state.config.popup_font_size.unwrap_or(13.0),
         autostart: state.config.autostart,
         hide_on_hotkey_if_visible: state.config.hide_on_hotkey_if_visible,
         paste_after_select: state.config.paste_after_select,
@@ -917,13 +933,35 @@ fn open_settings(state: &mut AppState) {
         max_clips: state.config.max_clips,
         max_total_bytes: state.config.max_total_bytes,
         max_age_days: state.config.max_age_days,
+        data_dir_override: state
+            .config
+            .data_dir
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        active_db_path,
+        db_dir_changed: false,
         included_apps,
         excluded_apps: format_excluded_apps(&state.config.excluded_apps),
+        custom_formats: state.config.custom_format_allowlist.clone(),
+        custom_format_draft: String::new(),
+        live_clipboard_formats,
+        stats_clip_count: state.summaries.len(),
+        stats_pinned_count: state.summaries.values().filter(|s| s.pinned).count(),
+        stats_group_count: state.popup.groups.len(),
+        stats_sqlite_bytes: state.storage.sqlite_bytes,
+        stats_external_bytes: state.storage.external_blob_bytes,
+        stats_external_files: 0,
+        stats_copies: state.config.stats_copies,
+        stats_pastes: state.config.stats_pastes,
+        stats_trip_copies: state.config.stats_trip_copies,
+        stats_trip_pastes: state.config.stats_trip_pastes,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         active_field: None,
         caret_visible: false,
         hovered: None,
         config_path: state.config_path.display().to_string(),
     };
+    state.worker.send(WorkerJob::LoadStats);
     ensure_target(
         &mut state.settings_rt,
         &state.d2d,
@@ -1048,6 +1086,28 @@ fn save_settings(state: &mut AppState) {
     state.theme_mode = state.settings.theme;
     state.config.theme = state.settings.theme.into();
     state.config.placement = state.settings.placement.into();
+    let fam = state.settings.font_family.trim();
+    state.config.popup_font_family = if fam.is_empty() || fam.eq_ignore_ascii_case("Segoe UI") {
+        None
+    } else {
+        Some(fam.to_string())
+    };
+    state.config.popup_font_size = if (state.settings.font_size - 13.0).abs() < 0.25 {
+        None
+    } else {
+        Some(state.settings.font_size)
+    };
+    let _ = state.d2d.set_ui_font(
+        state.config.popup_font_family.as_deref(),
+        state.config.popup_font_size,
+    );
+    state.config.data_dir = state
+        .settings
+        .data_dir_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     state.config.autostart = state.settings.autostart;
     state.config.hide_on_hotkey_if_visible = state.settings.hide_on_hotkey_if_visible;
     state.config.paste_after_select = state.settings.paste_after_select;
@@ -1062,6 +1122,7 @@ fn save_settings(state: &mut AppState) {
         parsed_included
     };
     state.config.excluded_apps = parse_excluded_apps(&state.settings.excluded_apps);
+    state.config.custom_format_allowlist = state.settings.custom_formats.clone();
 
     if let Ok(exe) = std::env::current_exe() {
         let _ = set_autostart(state.config.autostart, "Diptych", &exe);
@@ -2180,6 +2241,26 @@ fn handle_worker_events(state: &mut AppState) {
                 state.storage.status_message = Some(msg);
                 invalidate(state.popup_hwnd);
                 invalidate(state.storage_hwnd);
+            }
+            WorkerEvent::StatsLoaded {
+                clip_count,
+                pinned_count,
+                group_count,
+                sqlite_bytes,
+                external_blob_bytes,
+                external_blob_count,
+            } => {
+                state.settings.stats_clip_count = clip_count;
+                state.settings.stats_pinned_count = pinned_count;
+                state.settings.stats_group_count = group_count;
+                state.settings.stats_sqlite_bytes = sqlite_bytes;
+                state.settings.stats_external_bytes = external_blob_bytes;
+                state.settings.stats_external_files = external_blob_count;
+                state.settings.stats_copies = state.config.stats_copies;
+                state.settings.stats_pastes = state.config.stats_pastes;
+                state.settings.stats_trip_copies = state.config.stats_trip_copies;
+                state.settings.stats_trip_pastes = state.config.stats_trip_pastes;
+                invalidate(state.settings_hwnd);
             }
             WorkerEvent::Status(msg) => {
                 state.popup.status_hint = Some(msg.clone());
@@ -4609,9 +4690,11 @@ unsafe extern "system" fn settings_wnd_proc(
                 with_app(|state| {
                     let (w, h) = client_size(state.settings_hwnd);
                     cursor = match state.settings.hit_test(w, h, x, y) {
-                        Some(SettingsHit::IncludedAppsInput | SettingsHit::ExcludedAppsInput) => {
-                            IDC_IBEAM
-                        }
+                        Some(
+                            SettingsHit::IncludedAppsInput
+                            | SettingsHit::ExcludedAppsInput
+                            | SettingsHit::CustomFormatInput,
+                        ) => IDC_IBEAM,
                         Some(_) => IDC_HAND,
                         None => IDC_ARROW,
                     };
@@ -4644,6 +4727,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
+            let mut browse_db_ctx: Option<(WindowHandle, Option<PathBuf>)> = None;
             with_app(|state| {
                 let (w, h) = client_size(state.settings_hwnd);
                 let prev_recording = state.settings.recording_slot;
@@ -4664,6 +4748,15 @@ unsafe extern "system" fn settings_wnd_proc(
                         SettingsHit::Tab(tab) => {
                             state.settings.active_tab = tab;
                             state.settings.hotkey_error = None;
+                            if tab == SettingsTab::Types {
+                                state.settings.live_clipboard_formats =
+                                    list_current_clipboard_formats(
+                                        state.msg_hwnd,
+                                        state.registered,
+                                    );
+                            } else if tab == SettingsTab::StatsAbout {
+                                state.worker.send(WorkerJob::LoadStats);
+                            }
                         }
                         SettingsHit::HotkeySlot(slot) => {
                             start_hotkey_recording(state, slot, None);
@@ -4677,6 +4770,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         SettingsHit::Placement(choice) => {
                             state.settings.placement = choice;
                         }
+                        SettingsHit::CycleFontFamily => state.settings.cycle_font_family(),
+                        SettingsHit::CycleFontSize => state.settings.cycle_font_size(),
+                        SettingsHit::ResetFont => state.settings.reset_font(),
                         SettingsHit::ToggleAutostart => {
                             state.settings.autostart = !state.settings.autostart;
                         }
@@ -4706,6 +4802,26 @@ unsafe extern "system" fn settings_wnd_proc(
                         SettingsHit::CycleMaxClips => state.settings.cycle_max_clips(),
                         SettingsHit::CycleMaxBytes => state.settings.cycle_max_bytes(),
                         SettingsHit::CycleMaxAge => state.settings.cycle_max_age(),
+                        SettingsHit::BrowseDbFolder => {
+                            let init = state
+                                .settings
+                                .data_dir_override
+                                .as_deref()
+                                .map(PathBuf::from)
+                                .or_else(|| {
+                                    state
+                                        .config
+                                        .resolve_db_path(&state.config_path)
+                                        .parent()
+                                        .map(std::path::Path::to_path_buf)
+                                });
+                            browse_db_ctx = Some((state.settings_hwnd, init));
+                        }
+                        SettingsHit::ResetDbFolder => {
+                            if state.settings.data_dir_override.take().is_some() {
+                                state.settings.db_dir_changed = true;
+                            }
+                        }
                         SettingsHit::IncludedAppsInput => {
                             state.settings.active_field = Some(SettingsField::IncludedApps);
                             reset_caret_blink(state);
@@ -4713,6 +4829,42 @@ unsafe extern "system" fn settings_wnd_proc(
                         SettingsHit::ExcludedAppsInput => {
                             state.settings.active_field = Some(SettingsField::ExcludedApps);
                             reset_caret_blink(state);
+                        }
+                        SettingsHit::CustomFormatInput => {
+                            state.settings.active_field = Some(SettingsField::CustomFormat);
+                            reset_caret_blink(state);
+                        }
+                        SettingsHit::AddCustomFormat => {
+                            let draft = state.settings.custom_format_draft.clone();
+                            if state.settings.add_custom_format(&draft) {
+                                state.settings.custom_format_draft.clear();
+                            }
+                        }
+                        SettingsHit::RemoveCustomFormat(idx) => {
+                            if idx < state.settings.custom_formats.len() {
+                                state.settings.custom_formats.remove(idx);
+                            }
+                        }
+                        SettingsHit::RefreshClipboardFormats => {
+                            state.settings.live_clipboard_formats =
+                                list_current_clipboard_formats(state.msg_hwnd, state.registered);
+                        }
+                        SettingsHit::AddClipboardFormat(idx) => {
+                            if let Some(name) =
+                                state.settings.live_clipboard_formats.get(idx).cloned()
+                            {
+                                let _ = state.settings.add_custom_format(&name);
+                            }
+                        }
+                        SettingsHit::RefreshStats => {
+                            state.worker.send(WorkerJob::LoadStats);
+                        }
+                        SettingsHit::ResetTripOdometer => {
+                            state.config.stats_trip_copies = 0;
+                            state.config.stats_trip_pastes = 0;
+                            state.settings.stats_trip_copies = 0;
+                            state.settings.stats_trip_pastes = 0;
+                            let _ = state.config.save(&state.config_path);
                         }
                         SettingsHit::Cancel => {
                             stop_hotkey_recording(state);
@@ -4725,6 +4877,18 @@ unsafe extern "system" fn settings_wnd_proc(
                 sync_caret_timer(state);
                 invalidate(state.settings_hwnd);
             });
+            if let Some((owner, init_dir)) = browse_db_ctx {
+                // Run modal folder picker outside `with_app` so nested messages never re-borrow `APP`.
+                if let Some(chosen) =
+                    pick_folder(owner, "Select Diptych Database Folder", init_dir.as_deref())
+                {
+                    with_app(|state| {
+                        state.settings.data_dir_override = Some(chosen.display().to_string());
+                        state.settings.db_dir_changed = true;
+                        invalidate(state.settings_hwnd);
+                    });
+                }
+            }
             0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -4764,6 +4928,16 @@ unsafe extern "system" fn settings_wnd_proc(
                         update_live_hotkey_preview(state);
                     }
                     invalidate(state.settings_hwnd);
+                } else if msg == WM_KEYDOWN && vk == VK_RETURN
+                    && state.settings.active_field == Some(SettingsField::CustomFormat)
+                {
+                    handled = true;
+                    let draft = state.settings.custom_format_draft.clone();
+                    if state.settings.add_custom_format(&draft) {
+                        state.settings.custom_format_draft.clear();
+                    }
+                    reset_caret_blink(state);
+                    invalidate(state.settings_hwnd);
                 } else if msg == WM_KEYDOWN && vk == VK_BACK {
                     if let Some(field) = state.settings.active_field {
                         handled = true;
@@ -4773,6 +4947,9 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                             SettingsField::ExcludedApps => {
                                 state.settings.excluded_apps.pop();
+                            }
+                            SettingsField::CustomFormat => {
+                                state.settings.custom_format_draft.pop();
                             }
                         }
                         reset_caret_blink(state);
@@ -4819,6 +4996,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         match field {
                             SettingsField::IncludedApps => state.settings.included_apps.push(ch),
                             SettingsField::ExcludedApps => state.settings.excluded_apps.push(ch),
+                            SettingsField::CustomFormat => {
+                                state.settings.custom_format_draft.push(ch);
+                            }
                         }
                         reset_caret_blink(state);
                         invalidate(state.settings_hwnd);

@@ -143,6 +143,7 @@ pub enum WorkerJob {
     BackupDatabase,
     RestoreDatabase(PathBuf),
     CompactDatabase,
+    LoadStats,
     TrimMemory,
     RunRetention,
     Shutdown,
@@ -241,6 +242,14 @@ pub enum WorkerEvent {
     DeleteComplete {
         report: DeleteReport,
         summary: StorageSummary,
+    },
+    StatsLoaded {
+        clip_count: usize,
+        pinned_count: usize,
+        group_count: usize,
+        sqlite_bytes: u64,
+        external_blob_bytes: u64,
+        external_blob_count: usize,
     },
     Status(String),
     Error(String),
@@ -892,6 +901,23 @@ impl WorkerHandle {
                     },
                     WorkerJob::TrimMemory => {
                         store.shrink_memory();
+                    }
+                    WorkerJob::LoadStats => {
+                        if let Ok(summary) = store.storage_summary() {
+                            let group_count = store.list_groups().map(|g| g.len()).unwrap_or(0);
+                            emit(
+                                &evt_tx,
+                                notify_hwnd,
+                                WorkerEvent::StatsLoaded {
+                                    clip_count: summary.clip_count,
+                                    pinned_count: summary.pinned_count,
+                                    group_count,
+                                    sqlite_bytes: summary.sqlite_bytes,
+                                    external_blob_bytes: summary.external_blob_bytes,
+                                    external_blob_count: summary.external_blob_count,
+                                },
+                            );
+                        }
                     }
                     WorkerJob::UpdatePolicies {
                         format_policy: next_fmt,
