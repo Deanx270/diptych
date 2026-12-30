@@ -8,10 +8,13 @@ pub mod theme;
 
 pub use d2d::{
     D2dResources, TextAlign, TextStyle, apply_dwm_chrome, create_bitmap_from_png,
-    decode_png_premul_bgra, measure_text_width,
+    decode_png_premul_bgra, measure_text_width, measure_wrapped_text_size,
 };
 pub use diff::{DiffKind, DiffLine, compute_line_diff};
-pub use render::{render_compare, render_popup, render_properties, render_settings, render_storage};
+pub use render::{
+    render_compare, render_popup, render_properties, render_settings, render_storage,
+    render_tooltip,
+};
 pub use state::{
     COMPARE_HEIGHT, COMPARE_LINE_HEIGHT, COMPARE_WIDTH, CompareState, DEFAULT_POPUP_KEYS,
     FilterChip, GroupPrompt, HotkeySlot, PER_APP_PRESETS, POPUP_CHIP_ROW_HEIGHT,
@@ -26,7 +29,9 @@ pub use state::{
     SETTINGS_WIDTH, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT, STORAGE_FOOTER_HEIGHT,
     STORAGE_HEIGHT, STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, STORAGE_WIDTH, SettingsField,
     SettingsHit, SettingsState, SettingsTab, ShortcutsPage, StorageAgeFilter, StorageChip,
-    StorageHit, StorageRow, StorageSortChoice, StorageState, is_popup_header_drag,
+    StorageHit, StorageRow, StorageSortChoice, StorageState, TOOLTIP_FOOTER_HEIGHT,
+    TOOLTIP_MAX_IMAGE_H, TOOLTIP_MAX_IMAGE_W, TOOLTIP_MAX_TEXT_H, TOOLTIP_MAX_WIDTH,
+    TOOLTIP_MIN_HEIGHT, TOOLTIP_MIN_WIDTH, TOOLTIP_PAD, TooltipState, is_popup_header_drag,
     popup_chip_rects, popup_list_rect, popup_list_rect_for, popup_paste_button_rect,
     popup_preview_rect, popup_preview_toggle_rect, popup_search_clear_rect, popup_search_rect,
     popup_storage_link_rect, quick_slot_index_for_vk, quick_slot_label, storage_chip_rects,

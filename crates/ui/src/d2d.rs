@@ -432,6 +432,38 @@ pub fn measure_text_width(res: &D2dResources, text: &str, style: TextStyle) -> f
     }
 }
 
+/// Measures wrapped text bounds up to `max_width` × `max_height` for tight tooltip sizing.
+#[must_use]
+pub fn measure_wrapped_text_size(
+    res: &D2dResources,
+    text: &str,
+    style: TextStyle,
+    max_width: f32,
+    max_height: f32,
+) -> (f32, f32) {
+    if text.is_empty() {
+        return (0.0, 0.0);
+    }
+    let fmt = res.format(style);
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: DirectWrite factory, format, and UTF-16 slice are valid for the call duration.
+    unsafe {
+        let Ok(layout) = res.dwrite.CreateTextLayout(&wide, fmt, max_width.max(40.0), max_height.max(20.0)) else {
+            return (max_width.min(200.0), 36.0);
+        };
+        let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            (
+                metrics.widthIncludingTrailingWhitespace.ceil().clamp(40.0, max_width),
+                metrics.height.ceil().clamp(18.0, max_height),
+            )
+        } else {
+            (max_width.min(200.0), 36.0)
+        }
+    }
+}
+
 pub fn create_bitmap_from_png(
     target: &ID2D1HwndRenderTarget,
     png_bytes: &[u8],

@@ -1370,6 +1370,23 @@ pub const COMPARE_HEIGHT: f32 = 440.0;
 pub const COMPARE_HEADER_HEIGHT: f32 = 46.0;
 pub const COMPARE_LINE_HEIGHT: f32 = 20.0;
 
+pub const TOOLTIP_MIN_WIDTH: f32 = 220.0;
+pub const TOOLTIP_MAX_WIDTH: f32 = 436.0;
+pub const TOOLTIP_MIN_HEIGHT: f32 = 64.0;
+pub const TOOLTIP_MAX_IMAGE_W: f32 = 412.0;
+pub const TOOLTIP_MAX_IMAGE_H: f32 = 276.0;
+pub const TOOLTIP_MAX_TEXT_H: f32 = 260.0;
+pub const TOOLTIP_FOOTER_HEIGHT: f32 = 24.0;
+pub const TOOLTIP_PAD: f32 = 10.0;
+
+#[derive(Debug, Clone, Default)]
+pub struct TooltipState {
+    pub clip_id: Option<ClipId>,
+    pub text: Option<String>,
+    pub img_dims: Option<(u32, u32)>,
+    pub footer: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CompareState {
     pub left_label: String,

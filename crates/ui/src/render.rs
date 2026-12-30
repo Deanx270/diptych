@@ -19,7 +19,8 @@ use crate::state::{
     PropertiesHit, PropertiesState, RectF, SETTINGS_FOOTER_HEIGHT, SETTINGS_HEADER_HEIGHT,
     SETTINGS_TAB_HEIGHT, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT, STORAGE_FOOTER_HEIGHT,
     STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, SettingsField, SettingsHit, SettingsState,
-    SettingsTab, ShortcutsPage, StorageChip, StorageHit, StorageState, TYPES_VISIBLE_ROWS,
+    SettingsTab, ShortcutsPage, StorageChip, StorageHit, StorageState, TOOLTIP_FOOTER_HEIGHT,
+    TOOLTIP_PAD, TYPES_VISIBLE_ROWS, TooltipState,
     popup_chip_rects, popup_list_rect_for, popup_paste_button_rect, popup_preview_rect,
     popup_preview_toggle_rect, popup_search_clear_rect, popup_search_rect, popup_storage_link_rect,
     properties_cancel_rect, properties_group_rect, properties_pin_rect, properties_save_paste_rect,
@@ -3447,6 +3448,104 @@ fn render_properties_inner(
         TextStyle::BodyStrong,
         TextAlign::Center,
         palette.on_accent,
+    );
+
+    unsafe {
+        let _ = target.EndDraw(None, None);
+    }
+}
+
+pub fn render_tooltip(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &TooltipState,
+    bitmap: Option<&ID2D1Bitmap>,
+    width: f32,
+    height: f32,
+) {
+    with_frame_brush(target, || {
+        render_tooltip_inner(target, res, palette, state, bitmap, width, height);
+    });
+}
+
+fn render_tooltip_inner(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &TooltipState,
+    bitmap: Option<&ID2D1Bitmap>,
+    width: f32,
+    height: f32,
+) {
+    let clear = colorf(palette.bg_elevated);
+    // SAFETY: Caller invokes `render_tooltip` on a live render target before presenting.
+    unsafe {
+        target.BeginDraw();
+        target.Clear(Some(&clear));
+    }
+
+    let footer_top = (height - TOOLTIP_FOOTER_HEIGHT).max(TOOLTIP_PAD);
+    let body = RectF::new(
+        TOOLTIP_PAD,
+        TOOLTIP_PAD,
+        (width - TOOLTIP_PAD).max(TOOLTIP_PAD + 1.0),
+        (footer_top - TOOLTIP_PAD * 0.6).max(TOOLTIP_PAD + 1.0),
+    );
+
+    if let Some(bmp) = bitmap {
+        // SAFETY: Valid bitmap created against this render target; GetSize is read-only.
+        let sz = unsafe { bmp.GetSize() };
+        fill_round(target, body, radii::THUMB, palette.bg_sunken);
+        let dest = fit_bitmap_rect(
+            sz.width.max(1.0) as u32,
+            sz.height.max(1.0) as u32,
+            body,
+            2.0,
+        );
+        unsafe {
+            target.DrawBitmap(
+                bmp,
+                Some(&d2d_rect(dest)),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        stroke_round(target, body, radii::THUMB, 1.0, palette.border_subtle);
+    } else if let Some(text) = &state.text {
+        draw_text(
+            target,
+            res,
+            text,
+            body,
+            TextStyle::BodyWrap,
+            TextAlign::Leading,
+            palette.text_primary,
+        );
+    }
+
+    fill_rect(
+        target,
+        RectF::new(0.0, footer_top, width, height),
+        palette.bg_sunken,
+    );
+    draw_line(target, 0.0, footer_top, width, footer_top, palette.border_subtle);
+    draw_text(
+        target,
+        res,
+        &state.footer,
+        RectF::new(TOOLTIP_PAD, footer_top, width - TOOLTIP_PAD, height),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_muted,
+    );
+    stroke_round(
+        target,
+        RectF::new(0.5, 0.5, (width - 0.5).max(1.0), (height - 0.5).max(1.0)),
+        radii::WELL,
+        1.0,
+        palette.border_strong,
     );
 
     unsafe {
