@@ -34,6 +34,47 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --release -p diptych-app
 
+      - name: Generate THIRD_PARTY_LICENSES.txt
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
+          $pkgs = $meta.packages | Where-Object { $_.source -ne $null } | Sort-Object name, version
+          $sb = [System.Text.StringBuilder]::new()
+          [void]$sb.AppendLine("Diptych Third-Party Software Notices")
+          [void]$sb.AppendLine("==================================")
+          [void]$sb.AppendLine("")
+          [void]$sb.AppendLine("Diptych itself is licensed under the MIT License (see LICENSE).")
+          [void]$sb.AppendLine("This file lists the external crates resolved in Cargo.lock and includes")
+          [void]$sb.AppendLine("their bundled license and notice texts.")
+          [void]$sb.AppendLine("")
+          foreach ($pkg in $pkgs) {
+            $dir = Split-Path -Parent $pkg.manifest_path
+            $lic = if ($pkg.license) { $pkg.license } else { "UNKNOWN" }
+            $repo = if ($pkg.repository) { " - $($pkg.repository)" } else { "" }
+            [void]$sb.AppendLine("------------------------------------------------------------------------")
+            [void]$sb.AppendLine("$($pkg.name) $($pkg.version) ($lic)$repo")
+            [void]$sb.AppendLine("------------------------------------------------------------------------")
+            $files = Get-ChildItem -Path $dir -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE|UNLICENSE)($|[._-])' } |
+              Sort-Object Name
+            if ($files) {
+              foreach ($f in $files) {
+                [void]$sb.AppendLine("")
+                [void]$sb.AppendLine("--- $($f.Name) ---")
+                [void]$sb.AppendLine((Get-Content -Raw -LiteralPath $f.FullName).TrimEnd())
+              }
+            } else {
+              [void]$sb.AppendLine("(No standalone license file bundled in crate root; declared SPDX: $lic)")
+            }
+            [void]$sb.AppendLine("")
+          }
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) "THIRD_PARTY_LICENSES.txt"),
+            $sb.ToString(),
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          Write-Host ("Generated THIRD_PARTY_LICENSES.txt for $($pkgs.Count) crates")
+
       - name: Package portable zip and checksum
         shell: pwsh
         run: |
@@ -42,7 +83,7 @@ jobs:
           $stage = "dist\diptych-$tag-x86_64-pc-windows-msvc"
           $zip = "dist\diptych-$tag-x86_64-pc-windows-msvc.zip"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target\release\diptych.exe, README.md, LICENSE $stage
+          Copy-Item target\release\diptych.exe, README.md, LICENSE, THIRD_PARTY_LICENSES.txt $stage
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
           $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
           "$hash  $(Split-Path -Leaf $zip)" | Set-Content -Path "$zip.sha256" -Encoding ascii
