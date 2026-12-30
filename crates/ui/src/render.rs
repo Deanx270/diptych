@@ -3123,7 +3123,7 @@ fn render_settings_stats_about(
     fill_round(target, card3, radii::WELL, palette.bg_elevated);
     stroke_round(target, card3, radii::WELL, 1.0, palette.border_subtle);
     let ver = if state.app_version.is_empty() {
-        "0.1.0"
+        env!("CARGO_PKG_VERSION")
     } else {
         state.app_version.as_str()
     };
