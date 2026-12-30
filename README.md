@@ -27,26 +27,34 @@ Default paths otherwise:
 - **Everyday workflow:** Compact popup with `F3` full-res preview, Groups, `Special Paste` (13 text transforms, HTML/image conversions, horizontal/vertical PNG stitching), Copy Buffers 1–3, `Last 10` global hotkeys, `Alt+D` diff view, clip editor, drag-and-drop in and out (`CF_HDROP` upload files), and WAL-safe backup/restore.
 - **5-tab Settings window:** Configure **General** (theme, placement, live display font, retention caps, DB folder picker, accepted/excluded apps), **Shortcuts** (global open + action hotkeys, `Last 10` grid with `Win` toggles, **Per-App Paste** editor, and customizable **Popup Keys**), **Copy Buffers** (buffers 1–3), **Supported Types** (custom allowlist + live clipboard inspector), and **Stats & About** (DB totals + All-Time/Trip odometer).
 
-## Shortcuts
+## Shortcuts (Defaults — All Rebindable)
 
-Open tray **Global Hotkeys...** anytime to see active bindings and `config.toml` location.
+All global shortcuts and popup keys are configurable in **Settings → Shortcuts** (including **Per-App Paste...** and **Popup Keys...**) and **Settings → Copy Buffers**. Open tray **Global Hotkeys...** anytime to inspect your active bindings, registration status, and `config.toml` path.
 
-| Shortcut | Action |
-|---|---|
-| ``Ctrl+` `` | Toggle popup (rebindable in Settings) |
-| `Ctrl+1..9`, `Ctrl+0` | Paste slot (`Shift` = plain text) |
-| `Enter` / `Shift+Enter` | Paste / paste plain text (multi-select joins with separator) |
-| `F3` | Toggle preview pane (`Auto`, `Text`, `HTML`, `RTF`, `Img`) |
-| `Alt+P` / `Alt+F` | Special Paste bar / choose stored paste format |
-| `Alt+D` | Compare 2 selected clips (unified line diff, up to 400 lines/side) |
-| `Alt+Enter` | Properties, stored formats, and inline text editor |
-| `Ctrl+G` / `Ctrl+M` | Toggle Groups strip / move clip to group |
-| `F7` / `Ctrl+F7` | New group from selection / empty group |
-| `Ctrl+P` / `Ctrl+S` | Pin or unpin / export clip to Downloads |
-| `Ctrl+A` / `Ctrl+C` | Select all (when search is empty) / copy without pasting |
-| `Shift+Click` / `Ctrl+Click` | Range / multi-select (`Ctrl+Drag` = files only) |
-| `Delete` / `Ctrl+Z` | Delete clip(s) / undo last delete |
-| `Ctrl+Space` | Keep popup always on top |
+The table below lists **factory defaults** (changing any binding in Settings overrides these immediately):
+
+| Default Shortcut | Action | Scope |
+|---|---|---|
+| ``Ctrl+` `` | Toggle popup (plus optional Alt 2 & Alt 3 hotkeys) | Global |
+| *(unbound)* | `Text Only Paste`, `Save Clipboard`, `Copy & Save` | Global |
+| *(unbound)* | `Last 10 Items Copied` (`Pos 1`–`Pos 10`) | Global |
+| *(unbound)* | `Copy Buffers 1–3` (`Copy` / `Paste` / `Cut`) | Global |
+| `Ctrl+1..9`, `Ctrl+0` | Instant paste visible slot (`Shift` = plain; toggleable in **Popup Keys...**) | Popup |
+| `Enter` / `Shift+Enter` | Paste / paste plain text (multi-select joins with separator) | Popup |
+| `F3` | Toggle preview pane (`Auto`, `Text`, `HTML`, `RTF`, `Img`) | Popup |
+| `Alt+P` / `Alt+F` | Special Paste bar / choose stored paste format | Popup |
+| `Alt+D` | Compare 2 selected clips (unified line diff, up to 400 lines/side) | Popup |
+| `Alt+Enter` | Properties, stored formats, and inline text editor | Popup |
+| `Ctrl+G` / `Ctrl+M` | Toggle Groups strip / move clip to group | Popup |
+| `F7` / `Ctrl+F7` | New group from selection / empty group | Popup |
+| `Ctrl+P` / `Ctrl+S` | Pin or unpin / export clip to Downloads | Popup |
+| `Ctrl+A` / `Ctrl+C` | Select all (when search is empty) / copy without pasting | Popup |
+| `Delete` / `Ctrl+Z` | Delete clip(s) / undo last delete | Popup |
+| `Ctrl+Space` | Keep popup always on top | Popup |
+| *(unbound)* | Open Storage Manager | Popup |
+| `Shift+Click` / `Ctrl+Click` | Range / multi-select (`Ctrl+Drag` = files only) | Mouse |
+
+Arrow keys, `Home`/`End`, `Page Up`/`Page Down`, `Enter` (paste), `Esc` (clear/close), and `Backspace` (search edit / parent group) stay reserved for popup navigation.
 
 ## Search
 
@@ -74,7 +82,7 @@ diptych --bench-synthetic [N]  # Run synthetic storage/search/delete benchmark
 
 ## Configuration (`config.toml`)
 
-Common settings, hotkeys (primary + 2 extra open, `Text Only Paste`, `Save Clipboard`, `Copy & Save`, `Last 10`, Copy Buffers 1–3), **Per-App Paste** overrides, customizable **Popup Keys** (including slot-number & `Ctrl+1..0` toggles), display font, DB folder, custom format allowlist, and accepted/excluded apps are editable in the 5-tab **Settings** window. Extra options available directly in `config.toml`:
+Common settings, hotkeys (primary + 2 extra open, `Text Only Paste`, `Save Clipboard`, `Copy & Save`, `Last 10`, Copy Buffers 1–3), **Per-App Paste** overrides, customizable **Popup Keys** (including slot-number & `Ctrl+1..0` toggles), display font, DB folder, custom format allowlist, and accepted/excluded apps are editable in the 5-tab **Settings** window. All bindings live in `config.toml` (`[per_app_paste]`, `[quick_paste_keys]`, `[[copy_buffers]]`, `last_ten_hotkeys`). Extra options currently edited directly in `config.toml`:
 
 ```toml
 hotkey = "Ctrl+`"
@@ -84,13 +92,22 @@ lines_per_clip = 2                # 1..5
 popup_opacity_pct = 100           # 60..100
 sort_ascending = false
 show_pasted_indicator = false
+show_slot_numbers = true
+enable_ctrl_num_paste = true
 confirm_delete = false
 ignore_debounce_ms = 0
 multi_paste_separator = "[LF]"    # supports [LF] and [TAB]
+# popup_font_family = "Segoe UI"
+# popup_font_size = 13.0
 # data_dir = "D:\\DiptychData"
 
 [per_app_paste]
 "WindowsTerminal.exe" = "Ctrl+Shift+V"
+
+# Optional popup key overrides (defaults shown in Settings → Shortcuts → Popup Keys...):
+# [quick_paste_keys]
+# toggle_preview = "F3"
+# open_storage = ""
 
 # Copy Buffers 1..3 (optional, unbound by default — keep all 3 entries when set):
 # [[copy_buffers]]
