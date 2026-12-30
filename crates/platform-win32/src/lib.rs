@@ -27,7 +27,8 @@ pub use shell_thumb::shell_thumbnail_bgra;
 pub use shortcut::{has_start_menu_shortcut, set_start_menu_shortcut, start_menu_shortcut_path};
 pub use window::{
     PopupAnchorMode, SingleInstanceGuard, TrayIcon, WindowHandle, add_clipboard_listener,
-    caret_or_cursor_point, clamp_window_to_monitor, from_wide_null, is_local_fixed_drive,
+    attach_parent_console, caret_or_cursor_point, clamp_window_to_monitor, from_wide_null,
+    is_local_fixed_drive,
     is_system_dark_mode, position_popup_smart, position_popup_with_previous, process_name_for_hwnd,
     register_global_hotkey, register_taskbar_created_msg, remove_clipboard_listener,
     restore_foreground, send_ctrl_v, send_key_combo, set_autostart, set_window_opacity,

@@ -3,12 +3,16 @@ use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, POINT, RECT,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, POINT,
+    RECT,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows_sys::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
@@ -381,6 +385,17 @@ pub fn set_window_opacity(hwnd: WindowHandle, opacity_pct: u8) {
             }
             let alpha = ((u32::from(clamped) * 255) / 100).min(255) as u8;
             SetLayeredWindowAttributes(hwnd.as_raw(), 0, alpha, LWA_ALPHA);
+        }
+    }
+}
+
+/// Attaches the parent process's console when a GUI-subsystem binary is invoked with CLI flags.
+pub fn attach_parent_console() {
+    // SAFETY: Only attaches when stdout is absent so redirected pipes (`> file`) keep their handles.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if out.is_null() || out == INVALID_HANDLE_VALUE {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
 }
