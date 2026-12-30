@@ -830,6 +830,7 @@ fn is_legacy_dib_label(label: &str) -> bool {
 }
 
 fn toggle_preview_pane(state: &mut AppState) {
+    hide_hover_tooltip(state);
     state.popup.preview_open = !state.popup.preview_open;
     let w = state.popup.desired_width() as i32;
     let h = state.popup.desired_height() as i32;
@@ -1509,6 +1510,27 @@ fn show_popup(state: &mut AppState, mode: PopupAnchorMode) {
         SetForegroundWindow(state.popup_hwnd.as_raw());
     }
     invalidate(state.popup_hwnd);
+}
+
+fn place_tooltip_beside_popup(
+    popup_rect: RECT,
+    row_top: f32,
+    tip_w: i32,
+    tip_h: i32,
+    prefer_left: bool,
+) -> (i32, i32) {
+    let row_y = popup_rect.top + row_top.round() as i32;
+    let (primary_x, fallback_x) = if prefer_left {
+        (popup_rect.left - 8 - tip_w, popup_rect.right + 8)
+    } else {
+        (popup_rect.right + 8, popup_rect.left - 8 - tip_w)
+    };
+    let (cx, cy) = clamp_window_to_monitor(primary_x, row_y, tip_w, tip_h);
+    if (cx - primary_x).abs() > 2 {
+        clamp_window_to_monitor(fallback_x, row_y, tip_w, tip_h)
+    } else {
+        (cx, cy)
+    }
 }
 
 fn hide_hover_tooltip(state: &mut AppState) {
@@ -2345,14 +2367,13 @@ fn handle_worker_events(state: &mut AppState) {
                 }
                 let wi = tip_w.round() as i32;
                 let hi = tip_h.round() as i32;
-                let row_y = popup_rect.top + row_rect.top.round() as i32;
-                let x_right = popup_rect.right + 8;
-                let (cx, cy) = clamp_window_to_monitor(x_right, row_y, wi, hi);
-                let (x, y) = if (cx - x_right).abs() > 2 {
-                    clamp_window_to_monitor(popup_rect.left - 8 - wi, row_y, wi, hi)
-                } else {
-                    (cx, cy)
-                };
+                let (x, y) = place_tooltip_beside_popup(
+                    popup_rect,
+                    row_rect.top,
+                    wi,
+                    hi,
+                    state.popup.preview_open,
+                );
 
                 if let Some(rt) = &state.tooltip_rt {
                     unsafe {
