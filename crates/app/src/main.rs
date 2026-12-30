@@ -31,14 +31,14 @@ use diptych_platform_win32::{
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
     COMPARE_HEIGHT, COMPARE_LINE_HEIGHT, COMPARE_WIDTH, CompareState, D2dResources, FilterChip,
-    GroupPrompt, HotkeySlot, PER_APP_PRESETS, POPUP_MAX_HEIGHT, POPUP_MAX_WIDTH, POPUP_MIN_HEIGHT,
-    POPUP_MIN_WIDTH, POPUP_PREVIEW_EXTRA, PROPERTIES_HEIGHT, PROPERTIES_WIDTH, PopupGroup,
-    PopupHit, PopupRow, PopupState, PropertiesHit, PropertiesState, SETTINGS_HEIGHT,
-    SETTINGS_WIDTH, STORAGE_HEIGHT, STORAGE_WIDTH, SettingsField, SettingsHit, SettingsState,
-    SettingsTab, ShortcutsPage, StorageHit, StorageRow, StorageSortChoice, StorageState,
-    ThemeMode, ThemePalette, apply_dwm_chrome, compute_line_diff, create_bitmap_from_png,
-    is_popup_header_drag, quick_slot_index_for_vk, render_compare, render_popup,
-    render_properties, render_settings, render_storage,
+    GroupPrompt, HotkeySlot, PER_APP_PRESETS, POPUP_KEY_COUNT, POPUP_KEY_LABELS, POPUP_MAX_HEIGHT,
+    POPUP_MAX_WIDTH, POPUP_MIN_HEIGHT, POPUP_MIN_WIDTH, POPUP_PREVIEW_EXTRA, PROPERTIES_HEIGHT,
+    PROPERTIES_WIDTH, PopupGroup, PopupHit, PopupRow, PopupState, PropertiesHit, PropertiesState,
+    SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT, STORAGE_WIDTH, SettingsField, SettingsHit,
+    SettingsState, SettingsTab, ShortcutsPage, StorageHit, StorageRow, StorageSortChoice,
+    StorageState, ThemeMode, ThemePalette, apply_dwm_chrome, compute_line_diff,
+    create_bitmap_from_png, is_popup_header_drag, quick_slot_index_for_vk, render_compare,
+    render_popup, render_properties, render_settings, render_storage,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1HwndRenderTarget};
@@ -1016,6 +1016,134 @@ fn stop_hotkey_recording(state: &mut AppState) {
     }
 }
 
+const GLOBAL_HOTKEY_SLOTS: [HotkeySlot; 25] = [
+    HotkeySlot::PrimaryActivate,
+    HotkeySlot::ExtraActivate(0),
+    HotkeySlot::ExtraActivate(1),
+    HotkeySlot::TextOnlyPaste,
+    HotkeySlot::SaveClipboard,
+    HotkeySlot::CopyAndSave,
+    HotkeySlot::LastTen(0),
+    HotkeySlot::LastTen(1),
+    HotkeySlot::LastTen(2),
+    HotkeySlot::LastTen(3),
+    HotkeySlot::LastTen(4),
+    HotkeySlot::LastTen(5),
+    HotkeySlot::LastTen(6),
+    HotkeySlot::LastTen(7),
+    HotkeySlot::LastTen(8),
+    HotkeySlot::LastTen(9),
+    HotkeySlot::BufferCopy(0),
+    HotkeySlot::BufferPaste(0),
+    HotkeySlot::BufferCut(0),
+    HotkeySlot::BufferCopy(1),
+    HotkeySlot::BufferPaste(1),
+    HotkeySlot::BufferCut(1),
+    HotkeySlot::BufferCopy(2),
+    HotkeySlot::BufferPaste(2),
+    HotkeySlot::BufferCut(2),
+];
+
+fn hotkey_slot_label(slot: HotkeySlot) -> &'static str {
+    match slot {
+        HotkeySlot::PrimaryActivate => "Open Diptych",
+        HotkeySlot::ExtraActivate(0) => "Open (Alt 2)",
+        HotkeySlot::ExtraActivate(1) => "Open (Alt 3)",
+        HotkeySlot::ExtraActivate(_) => "Open (Alt)",
+        HotkeySlot::TextOnlyPaste => "Text Only Paste",
+        HotkeySlot::SaveClipboard => "Save Clipboard",
+        HotkeySlot::CopyAndSave => "Copy & Save",
+        HotkeySlot::LastTen(0) => "Pos 1",
+        HotkeySlot::LastTen(1) => "Pos 2",
+        HotkeySlot::LastTen(2) => "Pos 3",
+        HotkeySlot::LastTen(3) => "Pos 4",
+        HotkeySlot::LastTen(4) => "Pos 5",
+        HotkeySlot::LastTen(5) => "Pos 6",
+        HotkeySlot::LastTen(6) => "Pos 7",
+        HotkeySlot::LastTen(7) => "Pos 8",
+        HotkeySlot::LastTen(8) => "Pos 9",
+        HotkeySlot::LastTen(_) => "Pos 10",
+        HotkeySlot::BufferCopy(0) => "Buffer 1 Copy",
+        HotkeySlot::BufferPaste(0) => "Buffer 1 Paste",
+        HotkeySlot::BufferCut(0) => "Buffer 1 Cut",
+        HotkeySlot::BufferCopy(1) => "Buffer 2 Copy",
+        HotkeySlot::BufferPaste(1) => "Buffer 2 Paste",
+        HotkeySlot::BufferCut(1) => "Buffer 2 Cut",
+        HotkeySlot::BufferCopy(_) => "Buffer 3 Copy",
+        HotkeySlot::BufferPaste(_) => "Buffer 3 Paste",
+        HotkeySlot::BufferCut(_) => "Buffer 3 Cut",
+        HotkeySlot::PerAppDraft => "Per-App Paste",
+        HotkeySlot::PopupKey(i) => POPUP_KEY_LABELS.get(i).copied().unwrap_or("Popup Key"),
+    }
+}
+
+fn find_hotkey_conflict(
+    settings: &SettingsState,
+    target: HotkeySlot,
+    candidate: &HotkeySpec,
+) -> Option<HotkeySlot> {
+    if target == HotkeySlot::PerAppDraft {
+        return None;
+    }
+    let matches_other = |other: HotkeySlot| {
+        if other == target {
+            return false;
+        }
+        let raw = settings.slot_value(other).trim();
+        !raw.is_empty()
+            && parse_key_combo(raw)
+                .is_some_and(|spec| spec.modifiers == candidate.modifiers && spec.vk == candidate.vk)
+    };
+    if matches!(target, HotkeySlot::PopupKey(_)) {
+        (0..POPUP_KEY_COUNT)
+            .map(HotkeySlot::PopupKey)
+            .find(|&other| matches_other(other))
+    } else {
+        GLOBAL_HOTKEY_SLOTS
+            .into_iter()
+            .find(|&other| matches_other(other))
+    }
+}
+
+fn find_any_duplicate_hotkey(settings: &SettingsState) -> Option<(HotkeySlot, HotkeySlot, String)> {
+    for (idx, &slot) in GLOBAL_HOTKEY_SLOTS.iter().enumerate() {
+        let raw = settings.slot_value(slot).trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let Some(spec) = parse_key_combo(raw) else {
+            continue;
+        };
+        if let Some(&other) = GLOBAL_HOTKEY_SLOTS[..idx].iter().find(|&&prev| {
+            let prev_raw = settings.slot_value(prev).trim();
+            !prev_raw.is_empty()
+                && parse_key_combo(prev_raw)
+                    .is_some_and(|p| p.modifiers == spec.modifiers && p.vk == spec.vk)
+        }) {
+            return Some((other, slot, spec.label));
+        }
+    }
+    for idx in 0..POPUP_KEY_COUNT {
+        let slot = HotkeySlot::PopupKey(idx);
+        let raw = settings.slot_value(slot).trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let Some(spec) = parse_key_combo(raw) else {
+            continue;
+        };
+        if let Some(prev_idx) = (0..idx).find(|&prev_i| {
+            let prev_raw = settings.slot_value(HotkeySlot::PopupKey(prev_i)).trim();
+            !prev_raw.is_empty()
+                && parse_key_combo(prev_raw)
+                    .is_some_and(|p| p.modifiers == spec.modifiers && p.vk == spec.vk)
+        }) {
+            return Some((HotkeySlot::PopupKey(prev_idx), slot, spec.label));
+        }
+    }
+    None
+}
+
 fn toggle_slot_win_modifier(state: &mut AppState, slot: HotkeySlot) {
     if state.settings.recording_slot == Some(slot) {
         state.settings.recording_win = !state.settings.recording_win;
@@ -1039,6 +1167,18 @@ fn toggle_slot_win_modifier(state: &mut AppState, slot: HotkeySlot) {
         return;
     }
     if let Some(label) = format_hotkey(next_mods, spec.vk) {
+        let candidate = HotkeySpec {
+            modifiers: next_mods,
+            vk: spec.vk,
+            label: label.clone(),
+        };
+        if let Some(owner) = find_hotkey_conflict(&state.settings, slot, &candidate) {
+            state.settings.hotkey_error = Some(format!(
+                "{label} is already used by {}",
+                hotkey_slot_label(owner)
+            ));
+            return;
+        }
         state.settings.set_slot_value(slot, label);
         state.settings.hotkey_error = None;
     }
@@ -1052,10 +1192,34 @@ fn save_settings(state: &mut AppState) {
     let primary_raw = state.settings.hotkey_label.trim();
     let Some(primary_spec) = parse_global_hotkey(primary_raw) else {
         state.settings.active_tab = SettingsTab::Shortcuts;
+        state.settings.shortcuts_page = ShortcutsPage::Main;
         state.settings.hotkey_error = Some("Open Diptych requires a valid global shortcut".to_string());
         invalidate(state.settings_hwnd);
         return;
     };
+
+    if let Some((first, second, label)) = find_any_duplicate_hotkey(&state.settings) {
+        match second {
+            HotkeySlot::BufferCopy(_) | HotkeySlot::BufferPaste(_) | HotkeySlot::BufferCut(_) => {
+                state.settings.active_tab = SettingsTab::CopyBuffers;
+            }
+            HotkeySlot::PopupKey(_) => {
+                state.settings.active_tab = SettingsTab::Shortcuts;
+                state.settings.shortcuts_page = ShortcutsPage::QuickPasteKeys;
+            }
+            _ => {
+                state.settings.active_tab = SettingsTab::Shortcuts;
+                state.settings.shortcuts_page = ShortcutsPage::Main;
+            }
+        }
+        state.settings.hotkey_error = Some(format!(
+            "Duplicate shortcut: {label} is used by {} and {}",
+            hotkey_slot_label(first),
+            hotkey_slot_label(second)
+        ));
+        invalidate(state.settings_hwnd);
+        return;
+    }
 
     state.config.hotkey = primary_spec.label;
     state.config.activate_hotkeys_extra = state
@@ -5134,9 +5298,25 @@ unsafe extern "system" fn settings_wnd_proc(
                         let is_safe_bare = matches!(vk, VK_DELETE | VK_INSERT);
                         let valid = mods != 0 || is_fn_key || (is_local_slot && is_safe_bare);
                         if valid {
-                            state.settings.set_slot_value(slot, label);
-                            state.settings.hotkey_error = None;
-                            stop_hotkey_recording(state);
+                            let candidate = HotkeySpec {
+                                modifiers: mods,
+                                vk,
+                                label: label.clone(),
+                            };
+                            if let Some(owner) =
+                                find_hotkey_conflict(&state.settings, slot, &candidate)
+                            {
+                                // Stop recording so the subsequent WM_KEYUP does not clear the conflict error.
+                                stop_hotkey_recording(state);
+                                state.settings.hotkey_error = Some(format!(
+                                    "{label} is already used by {}",
+                                    hotkey_slot_label(owner)
+                                ));
+                            } else {
+                                state.settings.set_slot_value(slot, label);
+                                state.settings.hotkey_error = None;
+                                stop_hotkey_recording(state);
+                            }
                         } else {
                             state.settings.hotkey_error = Some(if is_local_slot {
                                 "Use Ctrl, Shift, Alt, F1–F12, Insert, or Delete".to_string()
@@ -5510,5 +5690,69 @@ unsafe extern "system" fn compare_wnd_proc(
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod hotkey_conflict_tests {
+    use super::*;
+
+    #[test]
+    fn detects_global_conflicts_across_tabs_and_normalizes_order() {
+        let mut s = SettingsState {
+            hotkey_label: "Ctrl+/".to_string(),
+            ..SettingsState::default()
+        };
+        s.last_ten_hotkeys[0] = "shift+ctrl+f1".to_string();
+        s.buffer_hotkeys[1][0] = "Ctrl+Alt+B".to_string();
+
+        let dup_pos2 = parse_key_combo("Ctrl+Shift+F1").unwrap();
+        assert_eq!(
+            find_hotkey_conflict(&s, HotkeySlot::LastTen(1), &dup_pos2),
+            Some(HotkeySlot::LastTen(0))
+        );
+        assert_eq!(
+            find_hotkey_conflict(&s, HotkeySlot::LastTen(0), &dup_pos2),
+            None
+        );
+        let dup_buf = parse_key_combo("Ctrl+Alt+B").unwrap();
+        assert_eq!(
+            find_hotkey_conflict(&s, HotkeySlot::LastTen(2), &dup_buf),
+            Some(HotkeySlot::BufferCopy(1))
+        );
+        assert!(find_any_duplicate_hotkey(&s).is_none());
+
+        s.last_ten_hotkeys[1] = "Ctrl+Shift+F1".to_string();
+        let (a, b, label) = find_any_duplicate_hotkey(&s).unwrap();
+        assert_eq!((a, b, label.as_str()), (HotkeySlot::LastTen(0), HotkeySlot::LastTen(1), "Ctrl+Shift+F1"));
+    }
+
+    #[test]
+    fn separates_global_popup_and_per_app_scopes() {
+        let mut s = SettingsState {
+            hotkey_label: "Ctrl+`".to_string(),
+            ..SettingsState::default()
+        };
+        s.popup_keys[0] = "F3".to_string();
+        s.popup_keys[1] = "Shift+Enter".to_string();
+
+        let f3 = parse_key_combo("F3").unwrap();
+        assert_eq!(
+            find_hotkey_conflict(&s, HotkeySlot::PopupKey(2), &f3),
+            Some(HotkeySlot::PopupKey(0))
+        );
+        assert_eq!(
+            find_hotkey_conflict(&s, HotkeySlot::LastTen(0), &f3),
+            None
+        );
+        assert_eq!(
+            find_hotkey_conflict(&s, HotkeySlot::PerAppDraft, &f3),
+            None
+        );
+        assert!(find_any_duplicate_hotkey(&s).is_none());
+
+        s.popup_keys[2] = "F3".to_string();
+        let (a, b, label) = find_any_duplicate_hotkey(&s).unwrap();
+        assert_eq!((a, b, label.as_str()), (HotkeySlot::PopupKey(0), HotkeySlot::PopupKey(2), "F3"));
     }
 }
