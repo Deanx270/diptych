@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::core::{Result as WinResult, w};
+use windows::core::{PCWSTR, Result as WinResult, w};
 
 use crate::state::RectF;
 use crate::theme::{ColorRgba, font_sizes};
@@ -72,76 +72,41 @@ impl std::fmt::Debug for D2dResources {
 
 impl D2dResources {
     pub fn new() -> WinResult<Self> {
+        Self::new_with_font(None, None)
+    }
+
+    pub fn new_with_font(font_family: Option<&str>, body_size: Option<f32>) -> WinResult<Self> {
         // SAFETY: Initializes single-threaded Direct2D and shared DirectWrite factories.
         let factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-
-        let ui_font = w!("Segoe UI");
-        let mono_font = w!("Consolas");
-
-        let make_fmt = |family, weight, size, wrap: bool| -> WinResult<IDWriteTextFormat> {
-            // SAFETY: Factory is valid and font family strings are static NUL-terminated UTF-16.
-            let fmt = unsafe {
-                dwrite.CreateTextFormat(
-                    family,
-                    None,
-                    weight,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!(""),
-                )?
-            };
-            let trimming = DWRITE_TRIMMING {
-                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                delimiter: 0,
-                delimiterCount: 0,
-            };
-            unsafe {
-                fmt.SetWordWrapping(if wrap {
-                    DWRITE_WORD_WRAPPING_WRAP
-                } else {
-                    DWRITE_WORD_WRAPPING_NO_WRAP
-                })?;
-                fmt.SetParagraphAlignment(if wrap {
-                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR
-                } else {
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-                })?;
-                let sign = dwrite.CreateEllipsisTrimmingSign(&fmt)?;
-                fmt.SetTrimming(&trimming, Some(&sign))?;
-            }
-            Ok(fmt)
-        };
-
-        let fmt_body_wrap = make_fmt(ui_font, DWRITE_FONT_WEIGHT_NORMAL, font_sizes::BODY, true)?;
-        // SAFETY: Uniform 18 DIP line pitch lets a 36 DIP content box clip cleanly to 2 full lines.
-        unsafe {
-            fmt_body_wrap.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 18.0, 13.5)?;
-        }
+        let (fmt_meta, fmt_body, fmt_body_wrap, fmt_body_strong, fmt_input, fmt_title, fmt_mono) =
+            build_text_formats(&dwrite, font_family, body_size)?;
 
         Ok(Self {
             factory,
-            fmt_meta: make_fmt(ui_font, DWRITE_FONT_WEIGHT_NORMAL, font_sizes::META, false)?,
-            fmt_body: make_fmt(ui_font, DWRITE_FONT_WEIGHT_NORMAL, font_sizes::BODY, false)?,
-            fmt_body_wrap,
-            fmt_body_strong: make_fmt(
-                ui_font,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                font_sizes::BODY,
-                false,
-            )?,
-            fmt_input: make_fmt(ui_font, DWRITE_FONT_WEIGHT_NORMAL, font_sizes::INPUT, false)?,
-            fmt_title: make_fmt(
-                ui_font,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                font_sizes::TITLE,
-                false,
-            )?,
-            fmt_mono: make_fmt(mono_font, DWRITE_FONT_WEIGHT_NORMAL, font_sizes::META, true)?,
             dwrite,
+            fmt_meta,
+            fmt_body,
+            fmt_body_wrap,
+            fmt_body_strong,
+            fmt_input,
+            fmt_title,
+            fmt_mono,
         })
+    }
+
+    pub fn set_ui_font(&mut self, font_family: Option<&str>, body_size: Option<f32>) -> WinResult<()> {
+        let (fmt_meta, fmt_body, fmt_body_wrap, fmt_body_strong, fmt_input, fmt_title, fmt_mono) =
+            build_text_formats(&self.dwrite, font_family, body_size)?;
+        self.fmt_meta = fmt_meta;
+        self.fmt_body = fmt_body;
+        self.fmt_body_wrap = fmt_body_wrap;
+        self.fmt_body_strong = fmt_body_strong;
+        self.fmt_input = fmt_input;
+        self.fmt_title = fmt_title;
+        self.fmt_mono = fmt_mono;
+        Ok(())
     }
 
     pub fn create_target(
@@ -181,6 +146,89 @@ impl D2dResources {
             TextStyle::Mono => &self.fmt_mono,
         }
     }
+}
+
+type TextFormatTuple = (
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+);
+
+fn build_text_formats(
+    dwrite: &IDWriteFactory,
+    font_family: Option<&str>,
+    body_size: Option<f32>,
+) -> WinResult<TextFormatTuple> {
+    let family_str = font_family
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Segoe UI");
+    let family_w: Vec<u16> = family_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let ui_font = PCWSTR(family_w.as_ptr());
+    let mono_font = w!("Consolas");
+
+    let body_sz = body_size.unwrap_or(font_sizes::BODY).clamp(11.0, 18.0);
+    let delta = body_sz - font_sizes::BODY;
+    let meta_sz = (font_sizes::META + delta * 0.5).clamp(10.0, 15.0);
+    let input_sz = (font_sizes::INPUT + delta * 0.75).clamp(12.0, 18.0);
+    let title_sz = (font_sizes::TITLE + delta * 0.5).clamp(14.0, 20.0);
+
+    let make_fmt = |family: PCWSTR, weight, size: f32, wrap: bool| -> WinResult<IDWriteTextFormat> {
+        // SAFETY: Factory is valid and `family` points to a NUL-terminated UTF-16 string.
+        let fmt = unsafe {
+            dwrite.CreateTextFormat(
+                family,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!(""),
+            )?
+        };
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        unsafe {
+            fmt.SetWordWrapping(if wrap {
+                DWRITE_WORD_WRAPPING_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            })?;
+            fmt.SetParagraphAlignment(if wrap {
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+            } else {
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            })?;
+            let sign = dwrite.CreateEllipsisTrimmingSign(&fmt)?;
+            fmt.SetTrimming(&trimming, Some(&sign))?;
+        }
+        Ok(fmt)
+    };
+
+    let fmt_body_wrap = make_fmt(ui_font, DWRITE_FONT_WEIGHT_NORMAL, body_sz, true)?;
+    let line_pitch = (body_sz * 1.38).round().max(16.0);
+    let baseline = (line_pitch * 0.75).round();
+    // SAFETY: Uniform line pitch keeps multi-line popup text rows cleanly bounded.
+    unsafe {
+        fmt_body_wrap.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_pitch, baseline)?;
+    }
+
+    Ok((
+        make_fmt(ui_font, DWRITE_FONT_WEIGHT_NORMAL, meta_sz, false)?,
+        make_fmt(ui_font, DWRITE_FONT_WEIGHT_NORMAL, body_sz, false)?,
+        fmt_body_wrap,
+        make_fmt(ui_font, DWRITE_FONT_WEIGHT_MEDIUM, body_sz, false)?,
+        make_fmt(ui_font, DWRITE_FONT_WEIGHT_NORMAL, input_sz, false)?,
+        make_fmt(ui_font, DWRITE_FONT_WEIGHT_SEMI_BOLD, title_sz, false)?,
+        make_fmt(mono_font, DWRITE_FONT_WEIGHT_NORMAL, meta_sz, true)?,
+    ))
 }
 
 /// Applies Windows 11 rounded corners and dark/light titlebar frame attributes.

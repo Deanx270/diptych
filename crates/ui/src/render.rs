@@ -18,16 +18,20 @@ use crate::state::{
     PopupState, PreviewContent, PropertiesHit, PropertiesState, RectF, SETTINGS_FOOTER_HEIGHT,
     SETTINGS_HEADER_HEIGHT, SETTINGS_TAB_HEIGHT, STORAGE_EXPANDED_EXTRA, STORAGE_FILTER_HEIGHT,
     STORAGE_FOOTER_HEIGHT, STORAGE_ROW_HEIGHT, STORAGE_SUMMARY_HEIGHT, SettingsField, SettingsHit,
-    SettingsState, SettingsTab, StorageChip, StorageHit, StorageState, popup_chip_rects,
-    popup_list_rect_for, popup_paste_button_rect, popup_preview_rect, popup_preview_toggle_rect,
-    popup_search_clear_rect, popup_search_rect, popup_storage_link_rect, properties_cancel_rect,
-    properties_group_rect, properties_pin_rect, properties_save_paste_rect, properties_save_rect,
-    properties_text_rect, quick_slot_label, settings_buffer_slots, settings_cancel_rect,
-    settings_excluded_rect, settings_included_rect, settings_last_ten_check_rect,
-    settings_max_age_rect, settings_max_bytes_rect, settings_max_clips_rect,
-    settings_placement_rects, settings_save_rect, settings_shortcut_slots, settings_tab_rects,
-    settings_theme_rects, settings_toggle_rect, storage_age_rect, storage_chip_rects,
-    storage_delete_button_rect, storage_search_clear_rect, storage_search_rect,
+    SettingsState, SettingsTab, StorageChip, StorageHit, StorageState, TYPES_VISIBLE_ROWS,
+    popup_chip_rects, popup_list_rect_for, popup_paste_button_rect, popup_preview_rect,
+    popup_preview_toggle_rect, popup_search_clear_rect, popup_search_rect, popup_storage_link_rect,
+    properties_cancel_rect, properties_group_rect, properties_pin_rect, properties_save_paste_rect,
+    properties_save_rect, properties_text_rect, quick_slot_label, settings_buffer_slots,
+    settings_cancel_rect, settings_clip_fmt_add_rects, settings_clip_fmt_refresh_rect,
+    settings_custom_fmt_add_rect, settings_custom_fmt_input_rect, settings_custom_fmt_remove_rects,
+    settings_db_browse_rect, settings_db_path_rect, settings_db_reset_rect, settings_excluded_rect,
+    settings_font_family_rect, settings_font_reset_rect, settings_font_size_rect,
+    settings_included_rect, settings_last_ten_check_rect, settings_max_age_rect,
+    settings_max_bytes_rect, settings_max_clips_rect, settings_placement_rects, settings_save_rect,
+    settings_shortcut_slots, settings_stats_refresh_rect, settings_stats_reset_trip_rect,
+    settings_tab_rects, settings_theme_rects, settings_toggle_rect, storage_age_rect,
+    storage_chip_rects, storage_delete_button_rect, storage_search_clear_rect, storage_search_rect,
     storage_select_visible_rect, storage_sort_rect, storage_undo_button_rect,
 };
 use crate::theme::{ThemeMode, ThemePalette, radii, spacing};
@@ -1490,28 +1494,8 @@ fn render_settings_inner(
         SettingsTab::General => render_settings_general(target, res, palette, state, width),
         SettingsTab::Shortcuts => render_settings_shortcuts(target, res, palette, state, width),
         SettingsTab::CopyBuffers => render_settings_copy_buffers(target, res, palette, state, width),
-        SettingsTab::Types => {
-            draw_text(
-                target,
-                res,
-                "Supported Types — coming in Stage 36 (configure custom_format_allowlist in config.toml meanwhile).",
-                RectF::new(spacing::LG, 120.0, width - spacing::LG, 180.0),
-                TextStyle::BodyWrap,
-                TextAlign::Leading,
-                palette.text_secondary,
-            );
-        }
-        SettingsTab::StatsAbout => {
-            draw_text(
-                target,
-                res,
-                "Stats & About — coming in Stage 36 (run `diptych --stats` for database totals).",
-                RectF::new(spacing::LG, 120.0, width - spacing::LG, 180.0),
-                TextStyle::BodyWrap,
-                TextAlign::Leading,
-                palette.text_secondary,
-            );
-        }
+        SettingsTab::Types => render_settings_types(target, res, palette, state, width),
+        SettingsTab::StatsAbout => render_settings_stats_about(target, res, palette, state, width),
     }
 
     let footer_top = height - SETTINGS_FOOTER_HEIGHT;
@@ -1761,7 +1745,7 @@ fn render_settings_general(
         target,
         res,
         "Theme",
-        RectF::new(spacing::LG, 98.0, 166.0, 124.0),
+        RectF::new(spacing::LG, 94.0, 166.0, 118.0),
         TextStyle::BodyStrong,
         TextAlign::Leading,
         palette.text_primary,
@@ -1787,7 +1771,7 @@ fn render_settings_general(
         target,
         res,
         "Popup placement",
-        RectF::new(spacing::LG, 136.0, 166.0, 162.0),
+        RectF::new(spacing::LG, 126.0, 166.0, 150.0),
         TextStyle::BodyStrong,
         TextAlign::Leading,
         palette.text_primary,
@@ -1804,21 +1788,70 @@ fn render_settings_general(
         );
     }
 
+    draw_text(
+        target,
+        res,
+        "Display font",
+        RectF::new(spacing::LG, 158.0, 166.0, 184.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    let font_buttons = [
+        (
+            settings_font_family_rect(),
+            state.font_family_label(),
+            SettingsHit::CycleFontFamily,
+        ),
+        (
+            settings_font_size_rect(),
+            state.font_size_label(),
+            SettingsHit::CycleFontSize,
+        ),
+        (
+            settings_font_reset_rect(),
+            "Reset".to_string(),
+            SettingsHit::ResetFont,
+        ),
+    ];
+    for (rect, label, hit) in font_buttons {
+        fill_round(
+            target,
+            rect,
+            radii::BUTTON,
+            if state.hovered == Some(hit) {
+                palette.bg_hover
+            } else {
+                palette.bg_elevated
+            },
+        );
+        stroke_round(target, rect, radii::BUTTON, 1.0, palette.border_strong);
+        draw_text(
+            target,
+            res,
+            &label,
+            RectF::new(rect.left + 6.0, rect.top, rect.right - 6.0, rect.bottom),
+            TextStyle::Meta,
+            TextAlign::Center,
+            palette.text_primary,
+        );
+    }
+
     let toggles = [
         (state.autostart, "Start Diptych with Windows", SettingsHit::ToggleAutostart),
         (
             state.hide_on_hotkey_if_visible,
-            "Hide popup on hotkey if already open",
+            "Hide popup on hotkey if open",
             SettingsHit::ToggleHideOnHotkey,
         ),
         (
             state.paste_after_select,
-            "Paste immediately after selection",
+            "Paste immediately on select",
             SettingsHit::TogglePasteAfterSelect,
         ),
         (
             state.update_order_on_paste,
-            "Move pasted clip to top of list",
+            "Move pasted clip to top",
             SettingsHit::ToggleUpdateOrderOnPaste,
         ),
     ];
@@ -1831,7 +1864,7 @@ fn render_settings_general(
             checked,
             state.hovered == Some(hit),
             label,
-            false,
+            true,
         );
     }
 
@@ -1878,8 +1911,55 @@ fn render_settings_general(
     draw_text(
         target,
         res,
+        "Database folder (applies on next restart)",
+        RectF::new(spacing::LG, 294.0, width - spacing::LG, 310.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_secondary,
+    );
+    let db_rect = settings_db_path_rect(width);
+    fill_round(target, db_rect, radii::BUTTON, palette.bg_sunken);
+    stroke_round(target, db_rect, radii::BUTTON, 1.0, palette.border_subtle);
+    draw_text(
+        target,
+        res,
+        state.db_folder_display(),
+        RectF::new(db_rect.left + 8.0, db_rect.top, db_rect.right - 8.0, db_rect.bottom),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_secondary,
+    );
+    for (rect, label, hit) in [
+        (settings_db_browse_rect(width), "Browse...", SettingsHit::BrowseDbFolder),
+        (settings_db_reset_rect(width), "Default", SettingsHit::ResetDbFolder),
+    ] {
+        fill_round(
+            target,
+            rect,
+            radii::BUTTON,
+            if state.hovered == Some(hit) {
+                palette.bg_hover
+            } else {
+                palette.bg_elevated
+            },
+        );
+        stroke_round(target, rect, radii::BUTTON, 1.0, palette.border_strong);
+        draw_text(
+            target,
+            res,
+            label,
+            rect,
+            TextStyle::Meta,
+            TextAlign::Center,
+            palette.text_primary,
+        );
+    }
+
+    draw_text(
+        target,
+        res,
         "Accepted apps — Include (* = all apps, semicolon-separated)",
-        RectF::new(spacing::LG, 338.0, width - spacing::LG, 356.0),
+        RectF::new(spacing::LG, 350.0, width - spacing::LG, 366.0),
         TextStyle::Meta,
         TextAlign::Leading,
         palette.text_secondary,
@@ -1900,7 +1980,7 @@ fn render_settings_general(
         target,
         res,
         "Excluded apps (semicolon-separated, e.g. KeePass.exe; 1Password.exe)",
-        RectF::new(spacing::LG, 400.0, width - spacing::LG, 418.0),
+        RectF::new(spacing::LG, 406.0, width - spacing::LG, 422.0),
         TextStyle::Meta,
         TextAlign::Leading,
         palette.text_secondary,
@@ -1917,14 +1997,25 @@ fn render_settings_general(
         state.caret_visible,
     );
 
+    let (hint, hint_color) = if state.db_dir_changed {
+        (
+            "Database folder updated — click Save and restart Diptych to use the new folder.",
+            palette.accent_text,
+        )
+    } else {
+        (
+            "Font changes apply immediately on Save. Use Shortcuts tab for Last-10 hotkeys.",
+            palette.text_muted,
+        )
+    };
     draw_text(
         target,
         res,
-        "Open the Shortcuts tab for global hotkeys and Last 10 clip positions (Ctrl+F1..F10).",
-        RectF::new(spacing::LG, 464.0, width - spacing::LG, 494.0),
+        hint,
+        RectF::new(spacing::LG, 464.0, width - spacing::LG, 496.0),
         TextStyle::Meta,
         TextAlign::Leading,
-        palette.text_muted,
+        hint_color,
     );
 }
 
@@ -2131,6 +2222,484 @@ fn render_settings_copy_buffers(
             palette.text_muted,
         );
     }
+}
+
+fn is_builtin_format_name(name: &str) -> bool {
+    matches!(
+        name,
+        "CF_UNICODETEXT"
+            | "CF_TEXT"
+            | "CF_OEMTEXT"
+            | "PNG"
+            | "CF_DIB"
+            | "CF_DIBV5"
+            | "HTML Format"
+            | "Rich Text Format"
+            | "CF_HDROP"
+    )
+}
+
+fn render_settings_types(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &SettingsState,
+    width: f32,
+) {
+    let mid = width * 0.5;
+    let info_card = RectF::new(spacing::LG, 96.0, width - spacing::LG, 152.0);
+    fill_round(target, info_card, radii::WELL, palette.bg_elevated);
+    stroke_round(target, info_card, radii::WELL, 1.0, palette.border_subtle);
+    draw_text(
+        target,
+        res,
+        "Built-in lossless formats (always captured)",
+        RectF::new(spacing::LG + 12.0, 102.0, width - spacing::LG - 12.0, 120.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    draw_text(
+        target,
+        res,
+        "CF_UNICODETEXT · PNG · CF_DIB / CF_DIBV5 · HTML Format · Rich Text Format · CF_HDROP",
+        RectF::new(spacing::LG + 12.0, 122.0, width - spacing::LG - 12.0, 146.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_secondary,
+    );
+
+    draw_text(
+        target,
+        res,
+        "Custom Format Allowlist",
+        RectF::new(spacing::LG, 164.0, mid - 8.0, 182.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    draw_settings_text_input(
+        target,
+        res,
+        palette,
+        settings_custom_fmt_input_rect(width),
+        &state.custom_format_draft,
+        "Format name...",
+        "Type format name...",
+        state.active_field == Some(SettingsField::CustomFormat),
+        state.caret_visible,
+    );
+    let add_btn = settings_custom_fmt_add_rect(width);
+    fill_round(
+        target,
+        add_btn,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::AddCustomFormat) {
+            palette.accent_hover
+        } else {
+            palette.accent_solid
+        },
+    );
+    draw_text(
+        target,
+        res,
+        "Add",
+        add_btn,
+        TextStyle::Meta,
+        TextAlign::Center,
+        palette.on_accent,
+    );
+
+    let left_box = RectF::new(spacing::LG, 222.0, mid - 8.0, 476.0);
+    fill_round(target, left_box, radii::WELL, palette.bg_sunken);
+    stroke_round(target, left_box, radii::WELL, 1.0, palette.border_subtle);
+    if state.custom_formats.is_empty() {
+        draw_text(
+            target,
+            res,
+            "No custom formats added yet",
+            left_box,
+            TextStyle::Meta,
+            TextAlign::Center,
+            palette.text_muted,
+        );
+    } else {
+        for (i, rem_rect) in settings_custom_fmt_remove_rects(width, state.custom_formats.len()) {
+            let top = 228.0 + i as f32 * 30.0;
+            draw_text(
+                target,
+                res,
+                &state.custom_formats[i],
+                RectF::new(spacing::LG + 10.0, top, rem_rect.left - 6.0, top + 28.0),
+                TextStyle::Meta,
+                TextAlign::Leading,
+                palette.text_primary,
+            );
+            fill_round(
+                target,
+                rem_rect,
+                radii::BUTTON,
+                if state.hovered == Some(SettingsHit::RemoveCustomFormat(i)) {
+                    palette.danger_tint
+                } else {
+                    palette.bg_elevated
+                },
+            );
+            stroke_round(target, rem_rect, radii::BUTTON, 1.0, palette.border_subtle);
+            draw_text(
+                target,
+                res,
+                "×",
+                rem_rect,
+                TextStyle::Meta,
+                TextAlign::Center,
+                palette.danger,
+            );
+        }
+    }
+
+    draw_text(
+        target,
+        res,
+        "On Clipboard Now",
+        RectF::new(mid + 8.0, 164.0, width - spacing::LG - 84.0, 182.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    let ref_btn = settings_clip_fmt_refresh_rect(width);
+    fill_round(
+        target,
+        ref_btn,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::RefreshClipboardFormats) {
+            palette.bg_hover
+        } else {
+            palette.bg_elevated
+        },
+    );
+    stroke_round(target, ref_btn, radii::BUTTON, 1.0, palette.border_strong);
+    draw_text(
+        target,
+        res,
+        "Refresh",
+        ref_btn,
+        TextStyle::Meta,
+        TextAlign::Center,
+        palette.text_primary,
+    );
+    draw_text(
+        target,
+        res,
+        "Click + Add to allowlist an unlisted clipboard format",
+        RectF::new(mid + 8.0, 190.0, width - spacing::LG, 212.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_muted,
+    );
+
+    let right_box = RectF::new(mid + 8.0, 222.0, width - spacing::LG, 476.0);
+    fill_round(target, right_box, radii::WELL, palette.bg_sunken);
+    stroke_round(target, right_box, radii::WELL, 1.0, palette.border_subtle);
+    if state.live_clipboard_formats.is_empty() {
+        draw_text(
+            target,
+            res,
+            "Clipboard is empty (click Refresh)",
+            right_box,
+            TextStyle::Meta,
+            TextAlign::Center,
+            palette.text_muted,
+        );
+    } else {
+        for (i, btn_rect) in
+            settings_clip_fmt_add_rects(width, state.live_clipboard_formats.len())
+        {
+            let name = &state.live_clipboard_formats[i];
+            let top = 228.0 + i as f32 * 30.0;
+            draw_text(
+                target,
+                res,
+                name,
+                RectF::new(mid + 18.0, top, btn_rect.left - 6.0, top + 28.0),
+                TextStyle::Meta,
+                TextAlign::Leading,
+                palette.text_primary,
+            );
+            let builtin = is_builtin_format_name(name);
+            let already = state
+                .custom_formats
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(name));
+            if builtin || already {
+                draw_text(
+                    target,
+                    res,
+                    if builtin { "Built-in" } else { "Added" },
+                    btn_rect,
+                    TextStyle::Meta,
+                    TextAlign::Center,
+                    palette.text_muted,
+                );
+            } else {
+                fill_round(
+                    target,
+                    btn_rect,
+                    radii::BUTTON,
+                    if state.hovered == Some(SettingsHit::AddClipboardFormat(i)) {
+                        palette.accent_tint
+                    } else {
+                        palette.bg_elevated
+                    },
+                );
+                stroke_round(target, btn_rect, radii::BUTTON, 1.0, palette.border_strong);
+                draw_text(
+                    target,
+                    res,
+                    "+ Add",
+                    btn_rect,
+                    TextStyle::Meta,
+                    TextAlign::Center,
+                    palette.accent_text,
+                );
+            }
+        }
+    }
+
+    let extra_note = if state.custom_formats.len() > TYPES_VISIBLE_ROWS {
+        format!(
+            "Showing first {TYPES_VISIBLE_ROWS} of {} custom formats.",
+            state.custom_formats.len()
+        )
+    } else {
+        "Custom formats are captured verbatim without transcoding.".to_string()
+    };
+    draw_text(
+        target,
+        res,
+        &extra_note,
+        RectF::new(spacing::LG, 482.0, width - spacing::LG, 504.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_muted,
+    );
+}
+
+fn render_settings_stats_about(
+    target: &ID2D1HwndRenderTarget,
+    res: &D2dResources,
+    palette: &ThemePalette,
+    state: &SettingsState,
+    width: f32,
+) {
+    let card1 = RectF::new(spacing::LG, 98.0, width - spacing::LG, 224.0);
+    fill_round(target, card1, radii::WELL, palette.bg_elevated);
+    stroke_round(target, card1, radii::WELL, 1.0, palette.border_subtle);
+    draw_text(
+        target,
+        res,
+        "Database Summary",
+        RectF::new(spacing::LG + 12.0, 104.0, width - 140.0, 128.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    let ref_btn = settings_stats_refresh_rect(width);
+    fill_round(
+        target,
+        ref_btn,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::RefreshStats) {
+            palette.bg_hover
+        } else {
+            palette.bg_surface
+        },
+    );
+    stroke_round(target, ref_btn, radii::BUTTON, 1.0, palette.border_strong);
+    draw_text(
+        target,
+        res,
+        "Refresh",
+        ref_btn,
+        TextStyle::Meta,
+        TextAlign::Center,
+        palette.text_primary,
+    );
+
+    let total_disk = state
+        .stats_sqlite_bytes
+        .saturating_add(state.stats_external_bytes);
+    let metrics = [
+        ("Stored Clips", state.stats_clip_count.to_string()),
+        ("Pinned Clips", state.stats_pinned_count.to_string()),
+        ("Groups", state.stats_group_count.to_string()),
+        ("SQLite Metadata", format_bytes(state.stats_sqlite_bytes)),
+        (
+            "External Blobs",
+            format!(
+                "{} ({} files)",
+                format_bytes(state.stats_external_bytes),
+                state.stats_external_files
+            ),
+        ),
+        ("Total Disk", format_bytes(total_disk)),
+    ];
+    let col_w = (width - spacing::LG * 2.0 - 24.0) / 3.0;
+    for (idx, (label, val)) in metrics.into_iter().enumerate() {
+        let col = idx % 3;
+        let row = idx / 3;
+        let x0 = spacing::LG + 12.0 + col as f32 * col_w;
+        let y0 = 136.0 + row as f32 * 40.0;
+        draw_text(
+            target,
+            res,
+            label,
+            RectF::new(x0, y0, x0 + col_w - 8.0, y0 + 16.0),
+            TextStyle::Meta,
+            TextAlign::Leading,
+            palette.text_muted,
+        );
+        draw_text(
+            target,
+            res,
+            &val,
+            RectF::new(x0, y0 + 16.0, x0 + col_w - 8.0, y0 + 36.0),
+            TextStyle::BodyStrong,
+            TextAlign::Leading,
+            palette.text_primary,
+        );
+    }
+
+    let card2 = RectF::new(spacing::LG, 236.0, width - spacing::LG, 350.0);
+    fill_round(target, card2, radii::WELL, palette.bg_elevated);
+    stroke_round(target, card2, radii::WELL, 1.0, palette.border_subtle);
+    draw_text(
+        target,
+        res,
+        "Usage Odometer",
+        RectF::new(spacing::LG + 12.0, 242.0, width - 150.0, 266.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    let reset_btn = settings_stats_reset_trip_rect(width);
+    fill_round(
+        target,
+        reset_btn,
+        radii::BUTTON,
+        if state.hovered == Some(SettingsHit::ResetTripOdometer) {
+            palette.bg_hover
+        } else {
+            palette.bg_surface
+        },
+    );
+    stroke_round(target, reset_btn, radii::BUTTON, 1.0, palette.border_strong);
+    draw_text(
+        target,
+        res,
+        "Reset Trip",
+        reset_btn,
+        TextStyle::Meta,
+        TextAlign::Center,
+        palette.text_primary,
+    );
+    let mid = width * 0.5;
+    draw_text(
+        target,
+        res,
+        "All-Time Odometer",
+        RectF::new(spacing::LG + 12.0, 276.0, mid - 8.0, 294.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_secondary,
+    );
+    draw_text(
+        target,
+        res,
+        &format!(
+            "Copies: {}   ·   Pastes: {}",
+            state.stats_copies, state.stats_pastes
+        ),
+        RectF::new(spacing::LG + 12.0, 296.0, mid - 8.0, 324.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    draw_text(
+        target,
+        res,
+        "Trip Odometer",
+        RectF::new(mid + 12.0, 276.0, width - spacing::LG - 12.0, 294.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_secondary,
+    );
+    draw_text(
+        target,
+        res,
+        &format!(
+            "Copies: {}   ·   Pastes: {}",
+            state.stats_trip_copies, state.stats_trip_pastes
+        ),
+        RectF::new(mid + 12.0, 296.0, width - spacing::LG - 12.0, 324.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.accent_text,
+    );
+
+    let card3 = RectF::new(spacing::LG, 362.0, width - spacing::LG, 498.0);
+    fill_round(target, card3, radii::WELL, palette.bg_elevated);
+    stroke_round(target, card3, radii::WELL, 1.0, palette.border_subtle);
+    let ver = if state.app_version.is_empty() {
+        "0.1.0"
+    } else {
+        state.app_version.as_str()
+    };
+    draw_text(
+        target,
+        res,
+        &format!("Diptych v{ver}  ·  MIT License"),
+        RectF::new(spacing::LG + 12.0, 372.0, width - spacing::LG - 12.0, 394.0),
+        TextStyle::BodyStrong,
+        TextAlign::Leading,
+        palette.text_primary,
+    );
+    draw_text(
+        target,
+        res,
+        "Clean-room Windows clipboard manager · Native Rust + Win32 + Direct2D · Zero telemetry",
+        RectF::new(spacing::LG + 12.0, 396.0, width - spacing::LG - 12.0, 416.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_secondary,
+    );
+    draw_text(
+        target,
+        res,
+        "Repository: https://github.com/Deanx270/diptych",
+        RectF::new(spacing::LG + 12.0, 420.0, width - spacing::LG - 12.0, 438.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.accent_text,
+    );
+    draw_text(
+        target,
+        res,
+        &format!("Database: {}", state.active_db_path),
+        RectF::new(spacing::LG + 12.0, 444.0, width - spacing::LG - 12.0, 464.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_muted,
+    );
+    draw_text(
+        target,
+        res,
+        &format!("Config:   {}", state.config_path),
+        RectF::new(spacing::LG + 12.0, 466.0, width - spacing::LG - 12.0, 488.0),
+        TextStyle::Meta,
+        TextAlign::Leading,
+        palette.text_muted,
+    );
 }
 
 pub fn render_properties(

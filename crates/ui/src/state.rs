@@ -1536,6 +1536,18 @@ pub const MAX_BYTES_PRESETS: [Option<u64>; 5] = [
     None,
 ];
 pub const MAX_AGE_PRESETS: [Option<u64>; 5] = [None, Some(7), Some(30), Some(90), Some(365)];
+pub const FONT_FAMILY_PRESETS: [&str; 8] = [
+    "Segoe UI",
+    "Segoe UI Variable",
+    "Cascadia Mono",
+    "Consolas",
+    "Calibri",
+    "Arial",
+    "Tahoma",
+    "Verdana",
+];
+pub const FONT_SIZE_PRESETS: [f32; 5] = [12.0, 13.0, 14.0, 15.0, 16.0];
+pub const TYPES_VISIBLE_ROWS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -1585,6 +1597,7 @@ pub enum HotkeySlot {
 pub enum SettingsField {
     IncludedApps,
     ExcludedApps,
+    CustomFormat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1627,8 +1640,20 @@ pub enum SettingsHit {
     CycleMaxClips,
     CycleMaxBytes,
     CycleMaxAge,
+    CycleFontFamily,
+    CycleFontSize,
+    ResetFont,
+    BrowseDbFolder,
+    ResetDbFolder,
     IncludedAppsInput,
     ExcludedAppsInput,
+    CustomFormatInput,
+    AddCustomFormat,
+    RemoveCustomFormat(usize),
+    RefreshClipboardFormats,
+    AddClipboardFormat(usize),
+    RefreshStats,
+    ResetTripOdometer,
     Cancel,
     Save,
 }
@@ -1653,6 +1678,8 @@ pub struct SettingsState {
     pub hotkey_error: Option<String>,
     pub theme: crate::theme::ThemeMode,
     pub placement: PlacementChoice,
+    pub font_family: String,
+    pub font_size: f32,
     pub autostart: bool,
     pub hide_on_hotkey_if_visible: bool,
     pub paste_after_select: bool,
@@ -1660,8 +1687,25 @@ pub struct SettingsState {
     pub max_clips: Option<usize>,
     pub max_total_bytes: Option<u64>,
     pub max_age_days: Option<u64>,
+    pub data_dir_override: Option<String>,
+    pub active_db_path: String,
+    pub db_dir_changed: bool,
     pub included_apps: String,
     pub excluded_apps: String,
+    pub custom_formats: Vec<String>,
+    pub custom_format_draft: String,
+    pub live_clipboard_formats: Vec<String>,
+    pub stats_clip_count: usize,
+    pub stats_pinned_count: usize,
+    pub stats_group_count: usize,
+    pub stats_sqlite_bytes: u64,
+    pub stats_external_bytes: u64,
+    pub stats_external_files: usize,
+    pub stats_copies: u64,
+    pub stats_pastes: u64,
+    pub stats_trip_copies: u64,
+    pub stats_trip_pastes: u64,
+    pub app_version: String,
     pub active_field: Option<SettingsField>,
     pub caret_visible: bool,
     pub hovered: Option<SettingsHit>,
@@ -1768,6 +1812,82 @@ impl SettingsState {
         self.max_age_days = MAX_AGE_PRESETS[next];
     }
 
+    pub fn cycle_font_family(&mut self) {
+        let current = if self.font_family.trim().is_empty() {
+            FONT_FAMILY_PRESETS[0]
+        } else {
+            self.font_family.trim()
+        };
+        let next = FONT_FAMILY_PRESETS
+            .iter()
+            .position(|&f| f.eq_ignore_ascii_case(current))
+            .map_or(0, |i| (i + 1) % FONT_FAMILY_PRESETS.len());
+        self.font_family = FONT_FAMILY_PRESETS[next].to_string();
+    }
+
+    pub fn cycle_font_size(&mut self) {
+        let cur = if self.font_size <= 0.0 {
+            13.0
+        } else {
+            self.font_size
+        };
+        let next = FONT_SIZE_PRESETS
+            .iter()
+            .position(|&s| (s - cur).abs() < 0.25)
+            .map_or(0, |i| (i + 1) % FONT_SIZE_PRESETS.len());
+        self.font_size = FONT_SIZE_PRESETS[next];
+    }
+
+    pub fn reset_font(&mut self) {
+        self.font_family = FONT_FAMILY_PRESETS[0].to_string();
+        self.font_size = 13.0;
+    }
+
+    pub fn add_custom_format(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || self
+                .custom_formats
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(trimmed))
+        {
+            return false;
+        }
+        self.custom_formats.push(trimmed.to_string());
+        true
+    }
+
+    #[must_use]
+    pub fn font_family_label(&self) -> String {
+        let name = if self.font_family.trim().is_empty() {
+            FONT_FAMILY_PRESETS[0]
+        } else {
+            self.font_family.trim()
+        };
+        format!("Font: {name}")
+    }
+
+    #[must_use]
+    pub fn font_size_label(&self) -> String {
+        let sz = if self.font_size <= 0.0 {
+            13.0
+        } else {
+            self.font_size
+        };
+        format!("Size: {:.0} pt", sz)
+    }
+
+    #[must_use]
+    pub fn db_folder_display(&self) -> &str {
+        if let Some(dir) = self.data_dir_override.as_deref().filter(|s| !s.is_empty()) {
+            dir
+        } else if !self.active_db_path.is_empty() {
+            &self.active_db_path
+        } else {
+            "(Default AppData\\Local\\Diptych)"
+        }
+    }
+
     #[must_use]
     pub fn max_clips_label(&self) -> String {
         match self.max_clips {
@@ -1818,6 +1938,15 @@ impl SettingsState {
                         return Some(SettingsHit::Placement(choice));
                     }
                 }
+                if settings_font_family_rect().contains(x, y) {
+                    return Some(SettingsHit::CycleFontFamily);
+                }
+                if settings_font_size_rect().contains(x, y) {
+                    return Some(SettingsHit::CycleFontSize);
+                }
+                if settings_font_reset_rect().contains(x, y) {
+                    return Some(SettingsHit::ResetFont);
+                }
                 let toggles = [
                     (settings_toggle_rect(0, width), SettingsHit::ToggleAutostart),
                     (settings_toggle_rect(1, width), SettingsHit::ToggleHideOnHotkey),
@@ -1837,6 +1966,12 @@ impl SettingsState {
                 }
                 if settings_max_age_rect(width).contains(x, y) {
                     return Some(SettingsHit::CycleMaxAge);
+                }
+                if settings_db_browse_rect(width).contains(x, y) {
+                    return Some(SettingsHit::BrowseDbFolder);
+                }
+                if settings_db_reset_rect(width).contains(x, y) {
+                    return Some(SettingsHit::ResetDbFolder);
                 }
                 if settings_included_rect(width).contains(x, y) {
                     return Some(SettingsHit::IncludedAppsInput);
@@ -1875,7 +2010,39 @@ impl SettingsState {
                     }
                 }
             }
-            SettingsTab::Types | SettingsTab::StatsAbout => {}
+            SettingsTab::Types => {
+                if settings_custom_fmt_input_rect(width).contains(x, y) {
+                    return Some(SettingsHit::CustomFormatInput);
+                }
+                if settings_custom_fmt_add_rect(width).contains(x, y) {
+                    return Some(SettingsHit::AddCustomFormat);
+                }
+                if settings_clip_fmt_refresh_rect(width).contains(x, y) {
+                    return Some(SettingsHit::RefreshClipboardFormats);
+                }
+                for (idx, remove_rect) in
+                    settings_custom_fmt_remove_rects(width, self.custom_formats.len())
+                {
+                    if remove_rect.contains(x, y) {
+                        return Some(SettingsHit::RemoveCustomFormat(idx));
+                    }
+                }
+                for (idx, add_rect) in
+                    settings_clip_fmt_add_rects(width, self.live_clipboard_formats.len())
+                {
+                    if add_rect.contains(x, y) {
+                        return Some(SettingsHit::AddClipboardFormat(idx));
+                    }
+                }
+            }
+            SettingsTab::StatsAbout => {
+                if settings_stats_refresh_rect(width).contains(x, y) {
+                    return Some(SettingsHit::RefreshStats);
+                }
+                if settings_stats_reset_trip_rect(width).contains(x, y) {
+                    return Some(SettingsHit::ResetTripOdometer);
+                }
+            }
         }
         None
     }
@@ -1929,7 +2096,7 @@ pub fn settings_theme_rects() -> [(crate::theme::ThemeMode, RectF); 3] {
     let mut x = 172.0;
     modes.map(|m| {
         let w = 78.0;
-        let rect = RectF::new(x, 98.0, x + w, 124.0);
+        let rect = RectF::new(x, 94.0, x + w, 118.0);
         x += w + 8.0;
         (m, rect)
     })
@@ -1940,45 +2107,133 @@ pub fn settings_placement_rects() -> [(PlacementChoice, RectF); 4] {
     let mut x = 172.0;
     PlacementChoice::ALL.map(|p| {
         let w = 76.0;
-        let rect = RectF::new(x, 136.0, x + w, 162.0);
+        let rect = RectF::new(x, 126.0, x + w, 150.0);
         x += w + 8.0;
         (p, rect)
     })
 }
 
 #[must_use]
+pub fn settings_font_family_rect() -> RectF {
+    RectF::new(172.0, 158.0, 348.0, 184.0)
+}
+
+#[must_use]
+pub fn settings_font_size_rect() -> RectF {
+    RectF::new(356.0, 158.0, 452.0, 184.0)
+}
+
+#[must_use]
+pub fn settings_font_reset_rect() -> RectF {
+    RectF::new(460.0, 158.0, 526.0, 184.0)
+}
+
+#[must_use]
 pub fn settings_toggle_rect(index: usize, width: f32) -> RectF {
-    let top = 176.0 + index as f32 * 28.0;
-    RectF::new(spacing::LG, top, (width - spacing::LG).max(240.0), top + 24.0)
+    let mid = width * 0.5;
+    let row = index / 2;
+    let top = 194.0 + row as f32 * 28.0;
+    if index.is_multiple_of(2) {
+        RectF::new(spacing::LG, top, mid - 8.0, top + 24.0)
+    } else {
+        RectF::new(mid + 8.0, top, width - spacing::LG, top + 24.0)
+    }
 }
 
 #[must_use]
 pub fn settings_max_clips_rect(width: f32) -> RectF {
     let each = ((width - spacing::LG * 2.0 - 20.0) / 3.0).max(120.0);
-    RectF::new(spacing::LG, 296.0, spacing::LG + each, 326.0)
+    RectF::new(spacing::LG, 256.0, spacing::LG + each, 284.0)
 }
 
 #[must_use]
 pub fn settings_max_bytes_rect(width: f32) -> RectF {
     let first = settings_max_clips_rect(width);
     let each = first.width();
-    RectF::new(first.right + 10.0, 296.0, first.right + 10.0 + each, 326.0)
+    RectF::new(first.right + 10.0, 256.0, first.right + 10.0 + each, 284.0)
 }
 
 #[must_use]
 pub fn settings_max_age_rect(width: f32) -> RectF {
     let second = settings_max_bytes_rect(width);
-    RectF::new(second.right + 10.0, 296.0, (width - spacing::LG).max(second.right + 100.0), 326.0)
+    RectF::new(second.right + 10.0, 256.0, (width - spacing::LG).max(second.right + 100.0), 284.0)
+}
+
+#[must_use]
+pub fn settings_db_path_rect(width: f32) -> RectF {
+    let browse = settings_db_browse_rect(width);
+    RectF::new(spacing::LG, 312.0, (browse.left - 8.0).max(200.0), 340.0)
+}
+
+#[must_use]
+pub fn settings_db_browse_rect(width: f32) -> RectF {
+    let reset = settings_db_reset_rect(width);
+    RectF::new(reset.left - 6.0 - 80.0, 312.0, reset.left - 6.0, 340.0)
+}
+
+#[must_use]
+pub fn settings_db_reset_rect(width: f32) -> RectF {
+    RectF::new(width - spacing::LG - 68.0, 312.0, width - spacing::LG, 340.0)
 }
 
 #[must_use]
 pub fn settings_included_rect(width: f32) -> RectF {
-    RectF::new(spacing::LG, 358.0, (width - spacing::LG).max(240.0), 388.0)
+    RectF::new(spacing::LG, 368.0, (width - spacing::LG).max(240.0), 396.0)
 }
 
 #[must_use]
 pub fn settings_excluded_rect(width: f32) -> RectF {
-    RectF::new(spacing::LG, 420.0, (width - spacing::LG).max(240.0), 450.0)
+    RectF::new(spacing::LG, 424.0, (width - spacing::LG).max(240.0), 452.0)
+}
+
+#[must_use]
+pub fn settings_custom_fmt_input_rect(width: f32) -> RectF {
+    let mid = width * 0.5;
+    RectF::new(spacing::LG, 186.0, mid - 8.0 - 62.0, 214.0)
+}
+
+#[must_use]
+pub fn settings_custom_fmt_add_rect(width: f32) -> RectF {
+    let mid = width * 0.5;
+    RectF::new(mid - 8.0 - 56.0, 186.0, mid - 8.0, 214.0)
+}
+
+#[must_use]
+pub fn settings_custom_fmt_remove_rects(width: f32, count: usize) -> Vec<(usize, RectF)> {
+    let mid = width * 0.5;
+    let right = mid - 14.0;
+    (0..count.min(TYPES_VISIBLE_ROWS))
+        .map(|i| {
+            let top = 228.0 + i as f32 * 30.0;
+            (i, RectF::new(right - 28.0, top + 2.0, right, top + 26.0))
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn settings_clip_fmt_refresh_rect(width: f32) -> RectF {
+    RectF::new(width - spacing::LG - 76.0, 162.0, width - spacing::LG, 184.0)
+}
+
+#[must_use]
+pub fn settings_clip_fmt_add_rects(width: f32, count: usize) -> Vec<(usize, RectF)> {
+    let right = width - spacing::LG - 8.0;
+    (0..count.min(TYPES_VISIBLE_ROWS))
+        .map(|i| {
+            let top = 228.0 + i as f32 * 30.0;
+            (i, RectF::new(right - 52.0, top + 2.0, right, top + 26.0))
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn settings_stats_refresh_rect(width: f32) -> RectF {
+    RectF::new(width - spacing::LG - 84.0, 104.0, width - spacing::LG - 10.0, 128.0)
+}
+
+#[must_use]
+pub fn settings_stats_reset_trip_rect(width: f32) -> RectF {
+    RectF::new(width - spacing::LG - 98.0, 242.0, width - spacing::LG - 10.0, 266.0)
 }
 
 #[must_use]
@@ -2281,6 +2536,19 @@ mod tests {
         assert_eq!(
             s.hit_test(SETTINGS_WIDTH, SETTINGS_HEIGHT, win_r.left + 6.0, win_r.top + 6.0),
             Some(SettingsHit::HotkeyWin(HotkeySlot::LastTen(0)))
+        );
+
+        s.cycle_font_family();
+        assert_eq!(s.font_family, "Segoe UI Variable");
+        s.cycle_font_size();
+        assert!((s.font_size - 14.0).abs() < 0.01);
+        assert!(s.add_custom_format("application/json"));
+        assert!(!s.add_custom_format("APPLICATION/JSON"));
+        s.active_tab = SettingsTab::StatsAbout;
+        let reset_r = settings_stats_reset_trip_rect(SETTINGS_WIDTH);
+        assert_eq!(
+            s.hit_test(SETTINGS_WIDTH, SETTINGS_HEIGHT, reset_r.left + 6.0, reset_r.top + 6.0),
+            Some(SettingsHit::ResetTripOdometer)
         );
     }
 
