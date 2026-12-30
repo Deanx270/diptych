@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod cli;
 mod config;
 mod worker;
@@ -15,7 +17,8 @@ use diptych_core::{
 };
 use diptych_platform_win32::{
     HotkeySpec, OleGuard, PopupAnchorMode, RegisteredFormats, SingleInstanceGuard, TrayIcon,
-    WindowHandle, accept_file_drops, add_clipboard_listener, build_hdrop_bytes,
+    WindowHandle, accept_file_drops, add_clipboard_listener, attach_parent_console,
+    build_hdrop_bytes,
     clamp_window_to_monitor, drag_threshold, extract_dropped_files, flush_ole_clipboard,
     format_hotkey, format_modifier_prefix, has_start_menu_shortcut, is_system_dark_mode,
     list_current_clipboard_formats, parse_global_hotkey, parse_key_combo, pick_folder,
@@ -262,6 +265,9 @@ struct AppState {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a != "--open") {
+        attach_parent_console();
+    }
     let (config, config_path) = AppConfig::load();
     let db_path = config.resolve_db_path(&config_path);
     let policy = config.format_policy();
@@ -329,17 +335,13 @@ fn main() {
     }
 
     let Ok(Some(_instance)) = SingleInstanceGuard::acquire("Local\\DiptychClipboardManager") else {
-        if open_on_start {
-            let class_w = to_wide_null("DiptychMsgWnd");
-            // SAFETY: Static NUL-terminated class name lookup; `PostMessageW` is thread-safe.
-            unsafe {
-                let existing = FindWindowW(class_w.as_ptr(), ptr::null());
-                if !existing.is_null() {
-                    PostMessageW(existing, WM_APP_SHOW_POPUP, 0, 0);
-                }
+        let class_w = to_wide_null("DiptychMsgWnd");
+        // SAFETY: Static NUL-terminated class name lookup; `PostMessageW` is thread-safe.
+        unsafe {
+            let existing = FindWindowW(class_w.as_ptr(), ptr::null());
+            if !existing.is_null() {
+                PostMessageW(existing, WM_APP_SHOW_POPUP, 0, 0);
             }
-        } else {
-            eprintln!("Diptych is already running.");
         }
         return;
     };
