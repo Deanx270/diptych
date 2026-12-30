@@ -34,7 +34,7 @@ use crate::state::{
     settings_per_app_preset_rects, settings_per_app_remove_rects, settings_placement_rects,
     settings_popup_key_slots, settings_popup_keys_check_rect, settings_popup_keys_open_rect,
     settings_popup_keys_reset_rect, settings_save_rect, settings_shortcut_slots,
-    settings_stats_refresh_rect, settings_stats_reset_trip_rect, settings_subpage_back_rect,
+    settings_start_menu_rect, settings_stats_refresh_rect, settings_stats_reset_trip_rect, settings_subpage_back_rect,
     settings_tab_rects, settings_theme_rects, settings_toggle_rect, storage_age_rect,
     storage_chip_rects, storage_delete_button_rect, storage_search_clear_rect, storage_search_rect,
     storage_select_visible_rect, storage_sort_rect, storage_undo_button_rect,
@@ -2002,24 +2002,31 @@ fn render_settings_general(
         state.caret_visible,
     );
 
+    draw_settings_checkbox(
+        target,
+        res,
+        palette,
+        settings_start_menu_rect(),
+        state.show_in_start_menu,
+        state.hovered == Some(SettingsHit::ToggleStartMenu),
+        "Show in Start Menu (Windows Search)",
+        true,
+    );
     let (hint, hint_color) = if state.db_dir_changed {
         (
-            "Database folder updated — click Save and restart Diptych to use the new folder.",
+            "Restart Diptych to use new DB folder.",
             palette.accent_text,
         )
     } else {
-        (
-            "Font changes apply immediately on Save. Use Shortcuts tab for Last-10 hotkeys.",
-            palette.text_muted,
-        )
+        ("Font applies on Save · DB on restart", palette.text_muted)
     };
     draw_text(
         target,
         res,
         hint,
-        RectF::new(spacing::LG, 464.0, width - spacing::LG, 496.0),
+        RectF::new(322.0, 464.0, width - spacing::LG, 488.0),
         TextStyle::Meta,
-        TextAlign::Leading,
+        TextAlign::Trailing,
         hint_color,
     );
 }

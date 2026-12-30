@@ -1693,6 +1693,7 @@ pub enum SettingsHit {
     Theme(crate::theme::ThemeMode),
     Placement(PlacementChoice),
     ToggleAutostart,
+    ToggleStartMenu,
     ToggleHideOnHotkey,
     TogglePasteAfterSelect,
     ToggleUpdateOrderOnPaste,
@@ -1760,6 +1761,7 @@ pub struct SettingsState {
     pub font_family: String,
     pub font_size: f32,
     pub autostart: bool,
+    pub show_in_start_menu: bool,
     pub hide_on_hotkey_if_visible: bool,
     pub paste_after_select: bool,
     pub update_order_on_paste: bool,
@@ -2093,6 +2095,9 @@ impl SettingsState {
                 if settings_excluded_rect(width).contains(x, y) {
                     return Some(SettingsHit::ExcludedAppsInput);
                 }
+                if settings_start_menu_rect().contains(x, y) {
+                    return Some(SettingsHit::ToggleStartMenu);
+                }
             }
             SettingsTab::Shortcuts => match self.shortcuts_page {
                 ShortcutsPage::Main => {
@@ -2360,6 +2365,11 @@ pub fn settings_included_rect(width: f32) -> RectF {
 #[must_use]
 pub fn settings_excluded_rect(width: f32) -> RectF {
     RectF::new(spacing::LG, 424.0, (width - spacing::LG).max(240.0), 452.0)
+}
+
+#[must_use]
+pub fn settings_start_menu_rect() -> RectF {
+    RectF::new(spacing::LG, 464.0, 310.0, 488.0)
 }
 
 #[must_use]
