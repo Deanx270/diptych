@@ -92,6 +92,7 @@ lines_per_clip = 2                # 1..5
 popup_opacity_pct = 100           # 60..100
 sort_ascending = false
 show_pasted_indicator = false
+show_hover_tooltip = true
 show_slot_numbers = true
 enable_ctrl_num_paste = true
 confirm_delete = false

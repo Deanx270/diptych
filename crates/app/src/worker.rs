@@ -72,6 +72,10 @@ pub enum WorkerJob {
         privacy: PrivacyFlags,
     },
     LoadPreview(ClipId),
+    LoadTooltip {
+        generation: u64,
+        id: ClipId,
+    },
     LoadThumbnail {
         id: ClipId,
         upgrade_label: bool,
@@ -193,6 +197,13 @@ pub enum WorkerEvent {
         png_bytes: Option<Vec<u8>>,
         png_dims: Option<(u32, u32)>,
         formats: Vec<StoredFormatMeta>,
+    },
+    TooltipLoaded {
+        generation: u64,
+        id: ClipId,
+        text: Option<String>,
+        png_bytes: Option<Vec<u8>>,
+        png_dims: Option<(u32, u32)>,
     },
     ThumbnailLoaded {
         id: ClipId,
@@ -474,6 +485,80 @@ impl WorkerHandle {
                                 png_bytes,
                                 png_dims,
                                 formats,
+                            },
+                        );
+                    }
+                    WorkerJob::LoadTooltip { generation, id } => {
+                        const TOOLTIP_MAX_EDGE: u32 = 420;
+                        const TOOLTIP_MAX_CHARS: usize = 1_600;
+                        let formats = store.clip_formats_meta(id).unwrap_or_default();
+                        let has_png = formats.iter().any(|f| f.format.as_str() == FormatId::PNG);
+                        let raw_png = if has_png
+                            && formats
+                                .iter()
+                                .find(|f| f.format.as_str() == FormatId::PNG)
+                                .is_some_and(|f| f.stored_size_bytes <= 8 * 1024 * 1024)
+                        {
+                            store
+                                .read_format_bytes(id, &FormatId::new(FormatId::PNG))
+                                .ok()
+                                .or_else(|| store.read_thumbnail(id).ok().flatten())
+                        } else {
+                            store.read_thumbnail(id).ok().flatten()
+                        };
+                        let (png_bytes, png_dims) = match raw_png {
+                            Some(raw) => {
+                                let dims = diptych_capture::png_dimensions(&raw);
+                                let display = if let Some((w, h)) = dims
+                                    && w.max(h) > TOOLTIP_MAX_EDGE
+                                {
+                                    diptych_capture::generate_png_thumbnail(&raw, TOOLTIP_MAX_EDGE)
+                                        .unwrap_or(raw)
+                                } else {
+                                    raw
+                                };
+                                (Some(display), dims)
+                            }
+                            None => (None, None),
+                        };
+                        let text = if png_bytes.is_some() {
+                            None
+                        } else {
+                            let raw_text = store
+                                .read_format_bytes(id, &FormatId::new(FormatId::UNICODE_TEXT))
+                                .ok()
+                                .and_then(|b| diptych_capture::decode_utf16_le_text(&b))
+                                .or_else(|| {
+                                    store
+                                        .read_format_bytes(id, &FormatId::new(FormatId::HTML))
+                                        .ok()
+                                        .map(|b| html_to_plain_text(&String::from_utf8_lossy(&b)))
+                                })
+                                .or_else(|| {
+                                    store
+                                        .read_format_bytes(id, &FormatId::new(FormatId::HDROP))
+                                        .ok()
+                                        .map(|h| parse_hdrop_paths(&h).join("\n"))
+                                        .filter(|s| !s.is_empty())
+                                });
+                            raw_text.map(|t| {
+                                if t.chars().count() > TOOLTIP_MAX_CHARS {
+                                    let cut: String = t.chars().take(TOOLTIP_MAX_CHARS).collect();
+                                    format!("{cut}…")
+                                } else {
+                                    t
+                                }
+                            })
+                        };
+                        emit(
+                            &evt_tx,
+                            notify_hwnd,
+                            WorkerEvent::TooltipLoaded {
+                                generation,
+                                id,
+                                text,
+                                png_bytes,
+                                png_dims,
                             },
                         );
                     }

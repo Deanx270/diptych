@@ -34,11 +34,14 @@ use diptych_ui::{
     GroupPrompt, HotkeySlot, PER_APP_PRESETS, POPUP_KEY_COUNT, POPUP_KEY_LABELS, POPUP_MAX_HEIGHT,
     POPUP_MAX_WIDTH, POPUP_MIN_HEIGHT, POPUP_MIN_WIDTH, POPUP_PREVIEW_EXTRA, PROPERTIES_HEIGHT,
     PROPERTIES_WIDTH, PopupGroup, PopupHit, PopupRow, PopupState, PropertiesHit, PropertiesState,
-    SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT, STORAGE_WIDTH, SettingsField, SettingsHit,
-    SettingsState, SettingsTab, ShortcutsPage, StorageHit, StorageRow, StorageSortChoice,
-    StorageState, ThemeMode, ThemePalette, apply_dwm_chrome, compute_line_diff,
-    create_bitmap_from_png, is_popup_header_drag, quick_slot_index_for_vk, render_compare,
-    render_popup, render_properties, render_settings, render_storage,
+    RectF, SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT, STORAGE_WIDTH, SettingsField,
+    SettingsHit, SettingsState, SettingsTab, ShortcutsPage, StorageHit, StorageRow,
+    StorageSortChoice, StorageState, TOOLTIP_FOOTER_HEIGHT, TOOLTIP_MAX_IMAGE_H,
+    TOOLTIP_MAX_IMAGE_W, TOOLTIP_MAX_TEXT_H, TOOLTIP_MAX_WIDTH, TOOLTIP_MIN_HEIGHT,
+    TOOLTIP_MIN_WIDTH, TOOLTIP_PAD, TextStyle, ThemeMode, ThemePalette, TooltipState,
+    apply_dwm_chrome, compute_line_diff, create_bitmap_from_png, is_popup_header_drag,
+    measure_wrapped_text_size, quick_slot_index_for_vk, render_compare, render_popup,
+    render_properties, render_settings, render_storage, render_tooltip,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1HwndRenderTarget};
@@ -57,14 +60,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTRANSPARENT,
     HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
     IDI_APPLICATION, IDYES, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
     MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO,
     MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG,
     MessageBoxW,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW,
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
     WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
@@ -72,7 +76,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN,
     WM_GETMINMAXINFO, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_OVERLAPPED,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
 
@@ -97,10 +102,12 @@ const TIMER_UNDO_FLUSH: usize = 1;
 const TIMER_CARET_BLINK: usize = 2;
 const TIMER_DRAG_HIDE: usize = 3;
 const TIMER_COPY_AND_SAVE: usize = 4;
+const TIMER_HOVER_TOOLTIP: usize = 5;
 const UNDO_GRACE_MS: i64 = 5_000;
 const CARET_BLINK_MS: u32 = 530;
 const DRAG_HIDE_DELAY_MS: u32 = 450;
 const COPY_AND_SAVE_DELAY_MS: u32 = 140;
+const HOVER_TOOLTIP_DELAY_MS: u32 = 550;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const MAX_POPUP_THUMBS: usize = 48;
 const MAX_STORAGE_THUMBS: usize = 48;
@@ -228,6 +235,7 @@ struct AppState {
     settings_hwnd: WindowHandle,
     props_hwnd: WindowHandle,
     compare_hwnd: WindowHandle,
+    tooltip_hwnd: WindowHandle,
     last_foreground: WindowHandle,
     d2d: D2dResources,
     popup_rt: Option<ID2D1HwndRenderTarget>,
@@ -235,9 +243,14 @@ struct AppState {
     settings_rt: Option<ID2D1HwndRenderTarget>,
     props_rt: Option<ID2D1HwndRenderTarget>,
     compare_rt: Option<ID2D1HwndRenderTarget>,
+    tooltip_rt: Option<ID2D1HwndRenderTarget>,
     popup_thumbs: HashMap<ClipId, ID2D1Bitmap>,
     storage_thumbs: HashMap<ClipId, ID2D1Bitmap>,
     preview_bmp: Option<ID2D1Bitmap>,
+    tooltip_bmp: Option<ID2D1Bitmap>,
+    tooltip: TooltipState,
+    hover_tooltip_target: Option<(ClipId, RectF)>,
+    tooltip_generation: u64,
     thumb_inflight: HashSet<ClipId>,
     summaries: HashMap<ClipId, ClipSummary>,
     index: SearchIndex,
@@ -379,12 +392,14 @@ fn main() {
     let settings_class = to_wide_null("DiptychSettingsWnd");
     let props_class = to_wide_null("DiptychPropsWnd");
     let compare_class = to_wide_null("DiptychCompareWnd");
+    let tooltip_class = to_wide_null("DiptychTooltipWnd");
     register_class(&msg_class, msg_wnd_proc, 0);
     register_class(&popup_class, popup_wnd_proc, CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS);
     register_class(&storage_class, storage_wnd_proc, CS_HREDRAW | CS_VREDRAW);
     register_class(&settings_class, settings_wnd_proc, CS_HREDRAW | CS_VREDRAW);
     register_class(&props_class, props_wnd_proc, CS_HREDRAW | CS_VREDRAW);
     register_class(&compare_class, compare_wnd_proc, CS_HREDRAW | CS_VREDRAW);
+    register_class(&tooltip_class, tooltip_wnd_proc, CS_HREDRAW | CS_VREDRAW);
 
     let msg_hwnd = create_window(
         0,
@@ -464,6 +479,17 @@ fn main() {
         COMPARE_HEIGHT as i32 + 39,
         WindowHandle::NULL,
     );
+    let tooltip_hwnd = create_window(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        &tooltip_class,
+        "Diptych Preview",
+        WS_POPUP,
+        0,
+        0,
+        TOOLTIP_MIN_WIDTH as i32,
+        TOOLTIP_MIN_HEIGHT as i32,
+        WindowHandle::NULL,
+    );
 
     let theme_mode: ThemeMode = config.theme.into();
     let palette = ThemePalette::resolve(theme_mode, is_system_dark_mode());
@@ -472,6 +498,7 @@ fn main() {
     apply_dwm_chrome(settings_hwnd.0, palette.is_dark);
     apply_dwm_chrome(props_hwnd.0, palette.is_dark);
     apply_dwm_chrome(compare_hwnd.0, palette.is_dark);
+    apply_dwm_chrome(tooltip_hwnd.0, palette.is_dark);
 
     let popup_rt = d2d
         .create_target(popup_hwnd.0, init_popup_w as u32, init_popup_h as u32)
@@ -480,6 +507,7 @@ fn main() {
     let settings_rt = None;
     let props_rt = None;
     let compare_rt = None;
+    let tooltip_rt = None;
 
     let _ = add_clipboard_listener(msg_hwnd);
     let taskbar_created_msg = register_taskbar_created_msg();
@@ -508,6 +536,7 @@ fn main() {
             settings_hwnd,
             props_hwnd,
             compare_hwnd,
+            tooltip_hwnd,
             last_foreground: WindowHandle::NULL,
             d2d,
             popup_rt,
@@ -515,9 +544,14 @@ fn main() {
             settings_rt,
             props_rt,
             compare_rt,
+            tooltip_rt,
             popup_thumbs: HashMap::new(),
             storage_thumbs: HashMap::new(),
             preview_bmp: None,
+            tooltip_bmp: None,
+            tooltip: TooltipState::default(),
+            hover_tooltip_target: None,
+            tooltip_generation: 0,
             thumb_inflight: HashSet::new(),
             summaries: HashMap::new(),
             index: SearchIndex::new(),
@@ -1477,7 +1511,22 @@ fn show_popup(state: &mut AppState, mode: PopupAnchorMode) {
     invalidate(state.popup_hwnd);
 }
 
+fn hide_hover_tooltip(state: &mut AppState) {
+    // SAFETY: Harmless if timer is not currently armed.
+    unsafe {
+        KillTimer(state.msg_hwnd.as_raw(), TIMER_HOVER_TOOLTIP);
+        ShowWindow(state.tooltip_hwnd.as_raw(), SW_HIDE);
+    }
+    state.tooltip_generation = state.tooltip_generation.wrapping_add(1);
+    state.hover_tooltip_target = None;
+    state.tooltip.clip_id = None;
+    state.tooltip.text = None;
+    state.tooltip.img_dims = None;
+    state.tooltip_bmp = None;
+}
+
 fn hide_popup(state: &mut AppState) {
+    hide_hover_tooltip(state);
     state.popup.chip = FilterChip::All;
     state.popup.query.clear();
     state.popup.selected = 0;
@@ -2196,6 +2245,137 @@ fn handle_worker_events(state: &mut AppState) {
                 state.popup.apply_preview_mode();
                 invalidate(state.popup_hwnd);
             }
+            WorkerEvent::TooltipLoaded {
+                generation,
+                id,
+                text,
+                png_bytes,
+                png_dims,
+            } => {
+                if generation != state.tooltip_generation {
+                    continue;
+                }
+                if unsafe { IsWindowVisible(state.popup_hwnd.as_raw()) } == 0 {
+                    continue;
+                }
+                let Some((target_id, row_rect)) = state.hover_tooltip_target else {
+                    continue;
+                };
+                if target_id != id || state.in_drag || state.in_menu || state.popup.scrollbar_dragging {
+                    continue;
+                }
+                ensure_target(
+                    &mut state.tooltip_rt,
+                    &state.d2d,
+                    state.tooltip_hwnd,
+                    TOOLTIP_MIN_WIDTH,
+                    TOOLTIP_MIN_HEIGHT,
+                );
+                let summary = state.summaries.get(&id);
+                let app = summary
+                    .and_then(|s| s.source_app.as_deref())
+                    .unwrap_or("System");
+                let age = summary
+                    .map(|s| format_age(now_unix_ms(), s.last_used_at_ms))
+                    .unwrap_or_default();
+                let sz = summary
+                    .map(|s| format_bytes(s.total_size_bytes))
+                    .unwrap_or_default();
+
+                let bmp = png_bytes.as_deref().and_then(|png| {
+                    state
+                        .tooltip_rt
+                        .as_ref()
+                        .and_then(|rt| create_bitmap_from_png(rt, png))
+                });
+
+                let (tip_w, tip_h, footer, body_text) = if let Some(ref b) = bmp {
+                    // SAFETY: Valid bitmap created against `tooltip_rt`.
+                    let bsz = unsafe { b.GetSize() };
+                    let iw = bsz.width.max(1.0);
+                    let ih = bsz.height.max(1.0);
+                    let scale = (TOOLTIP_MAX_IMAGE_W / iw).min(TOOLTIP_MAX_IMAGE_H / ih).min(1.0);
+                    let w = (iw * scale + TOOLTIP_PAD * 2.0 + 4.0)
+                        .ceil()
+                        .clamp(TOOLTIP_MIN_WIDTH, TOOLTIP_MAX_WIDTH);
+                    let h = (ih * scale + TOOLTIP_PAD * 1.6 + 4.0 + TOOLTIP_FOOTER_HEIGHT)
+                        .ceil()
+                        .clamp(120.0, TOOLTIP_MAX_IMAGE_H + 56.0);
+                    let dims_txt = png_dims
+                        .map(|(pw, ph)| format!("{pw} × {ph} px · "))
+                        .unwrap_or_default();
+                    (w, h, format!("{dims_txt}{app} · {age} · {sz}"), None)
+                } else {
+                    let body = text
+                        .or_else(|| summary.map(|s| s.preview.clone()))
+                        .unwrap_or_default();
+                    if body.is_empty() {
+                        continue;
+                    }
+                    let (tw, th) = measure_wrapped_text_size(
+                        &state.d2d,
+                        &body,
+                        TextStyle::BodyWrap,
+                        TOOLTIP_MAX_WIDTH - TOOLTIP_PAD * 2.0,
+                        TOOLTIP_MAX_TEXT_H,
+                    );
+                    let w = (tw + TOOLTIP_PAD * 2.0 + 8.0).clamp(TOOLTIP_MIN_WIDTH, TOOLTIP_MAX_WIDTH);
+                    let h = (th + TOOLTIP_PAD * 1.6 + TOOLTIP_FOOTER_HEIGHT)
+                        .clamp(TOOLTIP_MIN_HEIGHT, TOOLTIP_MAX_TEXT_H + 48.0);
+                    (w, h, format!("{app} · {age} · {sz}"), Some(body))
+                };
+
+                state.tooltip_bmp = bmp;
+                state.tooltip = TooltipState {
+                    clip_id: Some(id),
+                    text: body_text,
+                    img_dims: png_dims,
+                    footer,
+                };
+
+                let mut popup_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                // SAFETY: Valid window handle query for anchor placement.
+                unsafe {
+                    GetWindowRect(state.popup_hwnd.as_raw(), &mut popup_rect);
+                }
+                let wi = tip_w.round() as i32;
+                let hi = tip_h.round() as i32;
+                let row_y = popup_rect.top + row_rect.top.round() as i32;
+                let x_right = popup_rect.right + 8;
+                let (cx, cy) = clamp_window_to_monitor(x_right, row_y, wi, hi);
+                let (x, y) = if (cx - x_right).abs() > 2 {
+                    clamp_window_to_monitor(popup_rect.left - 8 - wi, row_y, wi, hi)
+                } else {
+                    (cx, cy)
+                };
+
+                if let Some(rt) = &state.tooltip_rt {
+                    unsafe {
+                        let _ = rt.Resize(&D2D_SIZE_U {
+                            width: wi.max(1) as u32,
+                            height: hi.max(1) as u32,
+                        });
+                    }
+                }
+                unsafe {
+                    SetWindowPos(
+                        state.tooltip_hwnd.as_raw(),
+                        HWND_TOPMOST,
+                        x,
+                        y,
+                        wi,
+                        hi,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    ShowWindow(state.tooltip_hwnd.as_raw(), SW_SHOWNOACTIVATE);
+                }
+                invalidate(state.tooltip_hwnd);
+            }
             WorkerEvent::ThumbnailLoaded {
                 id,
                 png_bytes,
@@ -2458,6 +2638,7 @@ fn handle_worker_events(state: &mut AppState) {
                 }
             }
             WorkerEvent::DatabaseRestored(msg) => {
+                hide_hover_tooltip(state);
                 state.popup_thumbs.clear();
                 state.storage_thumbs.clear();
                 state.preview_bmp = None;
@@ -3081,11 +3262,13 @@ fn apply_theme_change(state: &AppState) {
     apply_dwm_chrome(state.settings_hwnd.0, dark);
     apply_dwm_chrome(state.props_hwnd.0, dark);
     apply_dwm_chrome(state.compare_hwnd.0, dark);
+    apply_dwm_chrome(state.tooltip_hwnd.0, dark);
     invalidate(state.popup_hwnd);
     invalidate(state.storage_hwnd);
     invalidate(state.settings_hwnd);
     invalidate(state.props_hwnd);
     invalidate(state.compare_hwnd);
+    invalidate(state.tooltip_hwnd);
 }
 
 fn client_size(hwnd: WindowHandle) -> (f32, f32) {
@@ -3370,6 +3553,25 @@ unsafe extern "system" fn msg_wnd_proc(
                 with_app(|state| {
                     save_current_clipboard(state);
                     invalidate(state.popup_hwnd);
+                });
+            } else if wparam == TIMER_HOVER_TOOLTIP {
+                unsafe { KillTimer(hwnd, TIMER_HOVER_TOOLTIP) };
+                with_app(|state| {
+                    if !state.config.show_hover_tooltip
+                        || state.in_drag
+                        || state.in_menu
+                        || state.popup.scrollbar_dragging
+                        || unsafe { IsWindowVisible(state.popup_hwnd.as_raw()) } == 0
+                    {
+                        return;
+                    }
+                    if let Some((id, _)) = state.hover_tooltip_target {
+                        state.tooltip_generation = state.tooltip_generation.wrapping_add(1);
+                        state.worker.send(WorkerJob::LoadTooltip {
+                            generation: state.tooltip_generation,
+                            id,
+                        });
+                    }
                 });
             } else if wparam == TIMER_CARET_BLINK {
                 with_app(|state| {
@@ -3822,6 +4024,7 @@ unsafe extern "system" fn popup_wnd_proc(
             0
         }
         WM_SYSKEYDOWN => {
+            with_app(hide_hover_tooltip);
             let vk = wparam as u16;
             let mods = held_modifiers() & !MOD_WIN;
             let mut handled = false;
@@ -3843,6 +4046,7 @@ unsafe extern "system" fn popup_wnd_proc(
             }
         }
         WM_KEYDOWN => {
+            with_app(hide_hover_tooltip);
             let vk = wparam as u16;
             let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
             let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
@@ -4137,6 +4341,41 @@ unsafe extern "system" fn popup_wnd_proc(
                     state.popup.hovered = next;
                     invalidate(state.popup_hwnd);
                 }
+                let hover_row = if state.config.show_hover_tooltip
+                    && !state.in_drag
+                    && !state.in_menu
+                    && let Some(PopupHit::Row(idx)) = next
+                    && !(state.popup.preview_open && idx == state.popup.selected)
+                {
+                    state.popup.visible_layout(w, h).into_iter().find_map(|(i, rect)| {
+                        (i == idx)
+                            .then(|| state.popup.rows.get(idx).map(|r| (r.id, rect)))
+                            .flatten()
+                    })
+                } else {
+                    None
+                };
+                match hover_row {
+                    Some((cid, rect)) => {
+                        if state.hover_tooltip_target.map(|(t, _)| t) != Some(cid) {
+                            hide_hover_tooltip(state);
+                            state.hover_tooltip_target = Some((cid, rect));
+                            unsafe {
+                                SetTimer(
+                                    state.msg_hwnd.as_raw(),
+                                    TIMER_HOVER_TOOLTIP,
+                                    HOVER_TOOLTIP_DELAY_MS,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        if state.hover_tooltip_target.is_some() {
+                            hide_hover_tooltip(state);
+                        }
+                    }
+                }
             });
             if let Some((rx, ids)) = drag_req {
                 unsafe { ReleaseCapture() };
@@ -4260,6 +4499,7 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_MOUSELEAVE => {
             with_app(|state| {
+                hide_hover_tooltip(state);
                 if !state.popup.scrollbar_dragging && state.popup.hovered.take().is_some() {
                     invalidate(state.popup_hwnd);
                 }
@@ -4269,6 +4509,7 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_MOUSEWHEEL => {
             let raw_delta = ((wparam >> 16) as i16) as i32;
             with_app(|state| {
+                hide_hover_tooltip(state);
                 state.popup.wheel_accum += raw_delta;
                 let steps = state.popup.wheel_accum / 60;
                 if steps != 0 {
@@ -4287,6 +4528,7 @@ unsafe extern "system" fn popup_wnd_proc(
             let mut start_drag = false;
             let mut capture_scrollbar = false;
             with_app(|state| {
+                hide_hover_tooltip(state);
                 let (w, h) = client_size(state.popup_hwnd);
                 if let Some(hit) = state.popup.hit_test(w, h, x, y) {
                     match hit {
@@ -4464,6 +4706,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 GetWindowRect(hwnd, &mut rect);
             }
             with_app(|state| {
+                hide_hover_tooltip(state);
                 let raw_w = (rect.right - rect.left) as f32;
                 let raw_h = (rect.bottom - rect.top) as f32;
                 let compact_w = if state.popup.preview_open {
@@ -4486,6 +4729,7 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_LBUTTONDBLCLK => {
             let (x, y) = lparam_point(lparam);
             with_app(|state| {
+                hide_hover_tooltip(state);
                 let (w, h) = client_size(state.popup_hwnd);
                 if let Some(PopupHit::Row(idx)) = state.popup.hit_test(w, h, x, y)
                     && let Some(row) = state.popup.rows.get(idx)
@@ -4506,6 +4750,7 @@ unsafe extern "system" fn popup_wnd_proc(
             let mut snap: Option<RowMenuSnapshot> = None;
             let mut pill_target: Option<(GroupId, String)> = None;
             with_app(|state| {
+                hide_hover_tooltip(state);
                 let (w, h) = client_size(state.popup_hwnd);
                 let hit = state.popup.hit_test(w, h, x, y);
                 if let Some(PopupHit::GroupChip(Some(gid))) = hit {
@@ -4759,6 +5004,7 @@ unsafe extern "system" fn storage_wnd_proc(
             0
         }
         WM_KEYDOWN => {
+            with_app(hide_hover_tooltip);
             let vk = wparam as u16;
             with_app(|state| {
                 if state.storage.search_focused {
@@ -5564,6 +5810,7 @@ unsafe extern "system" fn props_wnd_proc(
             0
         }
         WM_KEYDOWN => {
+            with_app(hide_hover_tooltip);
             let vk = wparam as u16;
             with_app(|state| match vk {
                 VK_ESCAPE => {
@@ -5689,6 +5936,62 @@ unsafe extern "system" fn compare_wnd_proc(
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             0
         }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn tooltip_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            let (w, h) = client_size(WindowHandle::from_raw(hwnd));
+            with_app(|state| {
+                if let Some(rt) = &state.tooltip_rt {
+                    unsafe {
+                        let _ = rt.Resize(&D2D_SIZE_U {
+                            width: w as u32,
+                            height: h as u32,
+                        });
+                    }
+                }
+            });
+            0
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe { BeginPaint(hwnd, &mut ps) };
+            with_app(|state| {
+                let (w, h) = client_size(state.tooltip_hwnd);
+                let palette = active_palette(state);
+                if unsafe { IsWindowVisible(hwnd) } != 0 {
+                    ensure_target(
+                        &mut state.tooltip_rt,
+                        &state.d2d,
+                        state.tooltip_hwnd,
+                        TOOLTIP_MIN_WIDTH,
+                        TOOLTIP_MIN_HEIGHT,
+                    );
+                }
+                if let Some(rt) = &state.tooltip_rt {
+                    render_tooltip(
+                        rt,
+                        &state.d2d,
+                        palette,
+                        &state.tooltip,
+                        state.tooltip_bmp.as_ref(),
+                        w,
+                        h,
+                    );
+                }
+            });
+            unsafe { EndPaint(hwnd, &ps) };
+            0
+        }
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
