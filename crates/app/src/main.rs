@@ -2322,7 +2322,7 @@ fn handle_worker_events(state: &mut AppState) {
                         .clamp(TOOLTIP_MIN_WIDTH, TOOLTIP_MAX_WIDTH);
                     let h = (ih * scale + TOOLTIP_PAD * 1.6 + 4.0 + TOOLTIP_FOOTER_HEIGHT)
                         .ceil()
-                        .clamp(120.0, TOOLTIP_MAX_IMAGE_H + 56.0);
+                        .clamp(96.0, TOOLTIP_MAX_IMAGE_H + 46.0);
                     let dims_txt = png_dims
                         .map(|(pw, ph)| format!("{pw} × {ph} px · "))
                         .unwrap_or_default();

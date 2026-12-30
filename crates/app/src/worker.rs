@@ -489,8 +489,8 @@ impl WorkerHandle {
                         );
                     }
                     WorkerJob::LoadTooltip { generation, id } => {
-                        const TOOLTIP_MAX_EDGE: u32 = 420;
-                        const TOOLTIP_MAX_CHARS: usize = 1_600;
+                        const TOOLTIP_MAX_EDGE: u32 = 280;
+                        const TOOLTIP_MAX_CHARS: usize = 1_200;
                         let formats = store.clip_formats_meta(id).unwrap_or_default();
                         let has_png = formats.iter().any(|f| f.format.as_str() == FormatId::PNG);
                         let raw_png = if has_png
