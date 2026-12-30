@@ -24,7 +24,8 @@ Default paths otherwise:
 
 - **Lossless storage:** Deduplicates copies by BLAKE3 hash, drops redundant `CF_DIB` only after verifying pixel equivalence with `PNG`, encodes DIB-only images to lossless PNG, zstd-compresses large text/HTML/RTF, and stores large media outside SQLite.
 - **Fast Storage Manager:** One row per clip sorted largest-first with lazy thumbnails, search, age/category filters, batch delete with 5 s undo, and async orphan blob cleanup.
-- **Everyday workflow:** Compact popup with `F3` full-res preview, Groups, `Special Paste` (13 text transforms, HTML/image conversions, horizontal/vertical PNG stitching), Copy Buffers 1–3, `Alt+D` diff view, clip editor, drag-and-drop in and out (`CF_HDROP` upload files), and WAL-safe backup/restore.
+- **Everyday workflow:** Compact popup with `F3` full-res preview, Groups, `Special Paste` (13 text transforms, HTML/image conversions, horizontal/vertical PNG stitching), Copy Buffers 1–3, `Last 10` global hotkeys, `Alt+D` diff view, clip editor, drag-and-drop in and out (`CF_HDROP` upload files), and WAL-safe backup/restore.
+- **5-tab Settings window:** Configure **General** (theme, placement, live display font, retention caps, DB folder picker, accepted/excluded apps), **Shortcuts** (global open + action hotkeys, `Last 10` grid with `Win` toggles, **Per-App Paste** editor, and customizable **Popup Keys**), **Copy Buffers** (buffers 1–3), **Supported Types** (custom allowlist + live clipboard inspector), and **Stats & About** (DB totals + All-Time/Trip odometer).
 
 ## Shortcuts
 
@@ -73,7 +74,7 @@ diptych --bench-synthetic [N]  # Run synthetic storage/search/delete benchmark
 
 ## Configuration (`config.toml`)
 
-Common settings (hotkey, theme, placement, autostart, retention caps, excluded apps, basic paste behavior) are editable in the in-app **Settings** window. Extra options available directly in `config.toml`:
+Common settings, hotkeys (primary + 2 extra open, `Text Only Paste`, `Save Clipboard`, `Copy & Save`, `Last 10`, Copy Buffers 1–3), **Per-App Paste** overrides, customizable **Popup Keys** (including slot-number & `Ctrl+1..0` toggles), display font, DB folder, custom format allowlist, and accepted/excluded apps are editable in the 5-tab **Settings** window. Extra options available directly in `config.toml`:
 
 ```toml
 hotkey = "Ctrl+`"
@@ -116,4 +117,4 @@ Optional vulnerability check: `cargo audit` (run after `cargo install cargo-audi
 
 - [DESIGN.md](DESIGN.md) — Color tokens, WCAG 2.2 AA contrast, layout, and shortcuts
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Crate layout, storage format, and invariants
-- [LICENSE](LICENSE) — MIT License (dependencies use permissive licenses: MIT, Apache-2.0, BSD, Zlib, CC0-1.0, 0BSD, Unlicense, Unicode-3.0)
+- [LICENSE](LICENSE) — MIT License (dependencies use permissive licenses: MIT, Apache-2.0, BSD, Zlib, CC0-1.0, 0BSD, Unlicense, Unicode-3.0; release zips bundle a generated `THIRD_PARTY_LICENSES.txt`)
