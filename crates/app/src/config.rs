@@ -8,7 +8,7 @@ use diptych_core::format_policy::{
 };
 use diptych_core::{FormatPolicy, RetentionPolicy};
 use diptych_platform_win32::PopupAnchorMode;
-use diptych_ui::{PlacementChoice, ThemeMode};
+use diptych_ui::{DEFAULT_POPUP_KEYS, POPUP_KEY_COUNT, PlacementChoice, ThemeMode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -91,6 +91,86 @@ pub struct CopyBufferConfig {
     pub cut_hotkey: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickPasteKeys {
+    pub toggle_preview: String,
+    pub paste_plain: String,
+    pub special_paste: String,
+    pub paste_format: String,
+    pub compare: String,
+    pub properties: String,
+    pub toggle_groups: String,
+    pub move_to_group: String,
+    pub new_group_sel: String,
+    pub new_group_empty: String,
+    pub toggle_pin: String,
+    pub export_clip: String,
+    pub copy_only: String,
+    pub select_all: String,
+    pub undo_delete: String,
+    pub delete_clip: String,
+    pub keep_on_top: String,
+    pub open_storage: String,
+}
+
+impl Default for QuickPasteKeys {
+    fn default() -> Self {
+        Self::from_array(&std::array::from_fn(|i| DEFAULT_POPUP_KEYS[i].to_string()))
+    }
+}
+
+impl QuickPasteKeys {
+    #[must_use]
+    pub fn to_array(&self) -> [String; POPUP_KEY_COUNT] {
+        [
+            self.toggle_preview.clone(),
+            self.paste_plain.clone(),
+            self.special_paste.clone(),
+            self.paste_format.clone(),
+            self.compare.clone(),
+            self.properties.clone(),
+            self.toggle_groups.clone(),
+            self.move_to_group.clone(),
+            self.new_group_sel.clone(),
+            self.new_group_empty.clone(),
+            self.toggle_pin.clone(),
+            self.export_clip.clone(),
+            self.copy_only.clone(),
+            self.select_all.clone(),
+            self.undo_delete.clone(),
+            self.delete_clip.clone(),
+            self.keep_on_top.clone(),
+            self.open_storage.clone(),
+        ]
+    }
+
+    #[must_use]
+    pub fn from_array(a: &[String; POPUP_KEY_COUNT]) -> Self {
+        let g = |i: usize| a[i].trim().to_string();
+        Self {
+            toggle_preview: g(0),
+            paste_plain: g(1),
+            special_paste: g(2),
+            paste_format: g(3),
+            compare: g(4),
+            properties: g(5),
+            toggle_groups: g(6),
+            move_to_group: g(7),
+            new_group_sel: g(8),
+            new_group_empty: g(9),
+            toggle_pin: g(10),
+            export_clip: g(11),
+            copy_only: g(12),
+            select_all: g(13),
+            undo_delete: g(14),
+            delete_clip: g(15),
+            keep_on_top: g(16),
+            open_storage: g(17),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -118,6 +198,9 @@ pub struct AppConfig {
     pub excluded_apps: Vec<String>,
     pub custom_format_allowlist: Vec<String>,
     pub per_app_paste: HashMap<String, String>,
+    pub quick_paste_keys: QuickPasteKeys,
+    pub show_slot_numbers: bool,
+    pub enable_ctrl_num_paste: bool,
     pub activate_hotkeys_extra: Vec<String>,
     pub text_only_paste_hotkey: Option<String>,
     pub save_clipboard_hotkey: Option<String>,
@@ -168,6 +251,9 @@ impl Default for AppConfig {
             excluded_apps: Vec::new(),
             custom_format_allowlist: Vec::new(),
             per_app_paste: HashMap::new(),
+            quick_paste_keys: QuickPasteKeys::default(),
+            show_slot_numbers: true,
+            enable_ctrl_num_paste: true,
             activate_hotkeys_extra: Vec::new(),
             text_only_paste_hotkey: None,
             save_clipboard_hotkey: None,
@@ -400,5 +486,25 @@ mod tests {
         assert_eq!(parsed.extra_activate_slot(0), Some("Alt+\\"));
         assert_eq!(parsed.extra_activate_slot(1), None);
         assert_eq!(parsed.text_only_paste_hotkey.as_deref(), Some("Ctrl+Shift+V"));
+    }
+
+    #[test]
+    fn quick_paste_keys_default_and_round_trip() {
+        let legacy: AppConfig = toml::from_str("hotkey = \"Ctrl+`\"\n").unwrap();
+        assert_eq!(legacy.quick_paste_keys, QuickPasteKeys::default());
+        assert!(legacy.show_slot_numbers && legacy.enable_ctrl_num_paste);
+
+        let mut cfg = AppConfig::default();
+        cfg.quick_paste_keys.toggle_preview = "F4".to_string();
+        cfg.quick_paste_keys.open_storage = "Ctrl+O".to_string();
+        cfg.show_slot_numbers = false;
+        cfg.enable_ctrl_num_paste = false;
+        let toml_text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: AppConfig = toml::from_str(&toml_text).unwrap();
+        assert_eq!(parsed.quick_paste_keys.toggle_preview, "F4");
+        assert_eq!(parsed.quick_paste_keys.open_storage, "Ctrl+O");
+        assert!(!parsed.show_slot_numbers && !parsed.enable_ctrl_num_paste);
+        let round = QuickPasteKeys::from_array(&parsed.quick_paste_keys.to_array());
+        assert_eq!(round, parsed.quick_paste_keys);
     }
 }

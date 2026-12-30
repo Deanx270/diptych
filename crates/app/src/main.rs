@@ -27,13 +27,14 @@ use diptych_platform_win32::{
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
     COMPARE_HEIGHT, COMPARE_LINE_HEIGHT, COMPARE_WIDTH, CompareState, D2dResources, FilterChip,
-    GroupPrompt, HotkeySlot, POPUP_MAX_HEIGHT, POPUP_MAX_WIDTH, POPUP_MIN_HEIGHT, POPUP_MIN_WIDTH,
-    POPUP_PREVIEW_EXTRA, PROPERTIES_HEIGHT, PROPERTIES_WIDTH, PopupGroup, PopupHit, PopupRow,
-    PopupState, PropertiesHit, PropertiesState, SETTINGS_HEIGHT, SETTINGS_WIDTH, STORAGE_HEIGHT,
-    STORAGE_WIDTH, SettingsField, SettingsHit, SettingsState, SettingsTab, StorageHit, StorageRow,
-    StorageSortChoice, StorageState, ThemeMode, ThemePalette, apply_dwm_chrome, compute_line_diff,
-    create_bitmap_from_png, is_popup_header_drag, quick_slot_index_for_vk, render_compare,
-    render_popup, render_properties, render_settings, render_storage,
+    GroupPrompt, HotkeySlot, PER_APP_PRESETS, POPUP_MAX_HEIGHT, POPUP_MAX_WIDTH, POPUP_MIN_HEIGHT,
+    POPUP_MIN_WIDTH, POPUP_PREVIEW_EXTRA, PROPERTIES_HEIGHT, PROPERTIES_WIDTH, PopupGroup,
+    PopupHit, PopupRow, PopupState, PropertiesHit, PropertiesState, SETTINGS_HEIGHT,
+    SETTINGS_WIDTH, STORAGE_HEIGHT, STORAGE_WIDTH, SettingsField, SettingsHit, SettingsState,
+    SettingsTab, ShortcutsPage, StorageHit, StorageRow, StorageSortChoice, StorageState,
+    ThemeMode, ThemePalette, apply_dwm_chrome, compute_line_diff, create_bitmap_from_png,
+    is_popup_header_drag, quick_slot_index_for_vk, render_compare, render_popup,
+    render_properties, render_settings, render_storage,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1HwndRenderTarget};
@@ -45,8 +46,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture, SetCapture,
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_F3, VK_F7, VK_HOME, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RWIN,
-    VK_SHIFT, VK_SPACE, VK_UP,
+    VK_ESCAPE, VK_HOME, VK_INSERT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RWIN,
+    VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
@@ -71,7 +72,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
 
-use crate::config::{AppConfig, format_excluded_apps, parse_excluded_apps};
+use crate::config::{AppConfig, QuickPasteKeys, format_excluded_apps, parse_excluded_apps};
 use crate::worker::{
     SpecialPasteMode, WM_APP_WORKER_DONE, WorkerEvent, WorkerHandle, WorkerJob,
     cleanup_stale_drag_files, now_unix_ms,
@@ -395,6 +396,7 @@ fn main() {
     );
     let init_popup = PopupState {
         lines_per_clip: config.lines_per_clip,
+        hide_slot_numbers: !config.show_slot_numbers,
         show_pasted_indicator: config.show_pasted_indicator,
         custom_compact_width: config.popup_width.map_or(0.0, |w| w as f32),
         custom_height: config.popup_height.map_or(0.0, |h| h as f32),
@@ -901,8 +903,16 @@ fn open_settings(state: &mut AppState) {
         .to_string();
     let live_clipboard_formats =
         list_current_clipboard_formats(state.msg_hwnd, state.registered);
+    let mut per_app_entries: Vec<(String, String)> = state
+        .config
+        .per_app_paste
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    per_app_entries.sort_by_key(|(k, _)| k.to_ascii_lowercase());
     state.settings = SettingsState {
         active_tab,
+        shortcuts_page: ShortcutsPage::Main,
         hotkey_label: state.active_hotkey.label.clone(),
         extra_activate_hotkeys,
         text_only_paste_hotkey: state.config.text_only_paste_hotkey.clone().unwrap_or_default(),
@@ -912,6 +922,12 @@ fn open_settings(state: &mut AppState) {
         last_ten_send_paste: state.config.last_ten_send_paste,
         last_ten_update_order: state.config.last_ten_update_order,
         last_ten_use_active_group: state.config.last_ten_use_active_group,
+        per_app_entries,
+        per_app_exe_draft: String::new(),
+        per_app_combo_draft: String::new(),
+        popup_keys: state.config.quick_paste_keys.to_array(),
+        show_slot_numbers: state.config.show_slot_numbers,
+        enable_ctrl_num_paste: state.config.enable_ctrl_num_paste,
         buffer_hotkeys,
         buffer_filled,
         recording_slot: None,
@@ -1060,6 +1076,17 @@ fn save_settings(state: &mut AppState) {
     state.config.last_ten_send_paste = state.settings.last_ten_send_paste;
     state.config.last_ten_update_order = state.settings.last_ten_update_order;
     state.config.last_ten_use_active_group = state.settings.last_ten_use_active_group;
+    state.config.per_app_paste = state
+        .settings
+        .per_app_entries
+        .iter()
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .collect();
+    state.config.quick_paste_keys = QuickPasteKeys::from_array(&state.settings.popup_keys);
+    state.config.show_slot_numbers = state.settings.show_slot_numbers;
+    state.config.enable_ctrl_num_paste = state.settings.enable_ctrl_num_paste;
+    state.popup.hide_slot_numbers = !state.config.show_slot_numbers;
     for (cfg, hotkeys) in state
         .config
         .copy_buffers
@@ -1469,12 +1496,35 @@ fn build_hotkeys_overview(state: &AppState) -> String {
         lines.push(format!("  Buffer {}: {filled}", slot + 1));
     }
     lines.push(String::new());
+    let pk = &state.config.quick_paste_keys;
+    fn show_key(s: &str) -> &str {
+        if s.is_empty() { "unbound" } else { s }
+    }
     lines.push("Popup Shortcuts:".to_string());
     lines.push("  Ctrl+1..9, 0 — Instant paste slot (Shift = plain)".to_string());
-    lines.push("  F3 — Preview · Alt+P — Special Paste · Alt+F — Paste Format".to_string());
-    lines.push("  Alt+D — Compare 2 clips · Alt+Enter — Properties / Edit".to_string());
-    lines.push("  Ctrl+G/M/P/S/A/C/Z — Groups, Move, Pin, Export, All, Copy, Undo".to_string());
-    lines.push("  F7 / Ctrl+F7 — New group · Ctrl+Drag — Upload files only".to_string());
+    lines.push(format!(
+        "  {} — Preview · {} — Special Paste · {} — Paste Format",
+        show_key(&pk.toggle_preview),
+        show_key(&pk.special_paste),
+        show_key(&pk.paste_format)
+    ));
+    lines.push(format!(
+        "  {} — Compare 2 clips · {} — Properties / Edit",
+        show_key(&pk.compare),
+        show_key(&pk.properties)
+    ));
+    lines.push(format!(
+        "  {} / {} / {} / {} — Groups, Move, Pin, Export",
+        show_key(&pk.toggle_groups),
+        show_key(&pk.move_to_group),
+        show_key(&pk.toggle_pin),
+        show_key(&pk.export_clip)
+    ));
+    lines.push(format!(
+        "  {} / {} — New group · Ctrl+Drag — Upload files only",
+        show_key(&pk.new_group_sel),
+        show_key(&pk.new_group_empty)
+    ));
     lines.push(String::new());
     lines.push(format!("Config: {}", state.config_path.display()));
     lines.join("\n")
@@ -3287,6 +3337,184 @@ unsafe extern "system" fn msg_wnd_proc(
     }
 }
 
+fn key_matches_spec(raw: &str, held_mods: u32, vk: u16) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    parse_key_combo(trimmed).is_some_and(|spec| spec.modifiers == held_mods && spec.vk == vk)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PopupKeyAction {
+    TogglePreview,
+    PastePlain,
+    SpecialPaste,
+    PasteFormat,
+    Compare,
+    Properties,
+    ToggleGroups,
+    MoveToGroup,
+    NewGroupSel,
+    NewGroupEmpty,
+    TogglePin,
+    ExportClip,
+    CopyOnly,
+    SelectAll,
+    UndoDelete,
+    DeleteClip,
+    KeepOnTop,
+    OpenStorage,
+}
+
+fn match_popup_key_action(keys: &QuickPasteKeys, mods: u32, vk: u16) -> Option<PopupKeyAction> {
+    let checks: [(&str, PopupKeyAction); 18] = [
+        (&keys.toggle_preview, PopupKeyAction::TogglePreview),
+        (&keys.paste_plain, PopupKeyAction::PastePlain),
+        (&keys.special_paste, PopupKeyAction::SpecialPaste),
+        (&keys.paste_format, PopupKeyAction::PasteFormat),
+        (&keys.compare, PopupKeyAction::Compare),
+        (&keys.properties, PopupKeyAction::Properties),
+        (&keys.toggle_groups, PopupKeyAction::ToggleGroups),
+        (&keys.move_to_group, PopupKeyAction::MoveToGroup),
+        (&keys.new_group_sel, PopupKeyAction::NewGroupSel),
+        (&keys.new_group_empty, PopupKeyAction::NewGroupEmpty),
+        (&keys.toggle_pin, PopupKeyAction::TogglePin),
+        (&keys.export_clip, PopupKeyAction::ExportClip),
+        (&keys.copy_only, PopupKeyAction::CopyOnly),
+        (&keys.select_all, PopupKeyAction::SelectAll),
+        (&keys.undo_delete, PopupKeyAction::UndoDelete),
+        (&keys.delete_clip, PopupKeyAction::DeleteClip),
+        (&keys.keep_on_top, PopupKeyAction::KeepOnTop),
+        (&keys.open_storage, PopupKeyAction::OpenStorage),
+    ];
+    for (spec, action) in checks {
+        if key_matches_spec(spec, mods, vk) {
+            return Some(action);
+        }
+    }
+    None
+}
+
+fn execute_popup_key_action(state: &mut AppState, action: PopupKeyAction) -> bool {
+    match action {
+        PopupKeyAction::TogglePreview => toggle_preview_pane(state),
+        PopupKeyAction::PastePlain => {
+            if let Some(id) = state.popup.selected_row().map(|r| r.id) {
+                state.worker.send(WorkerJob::PreparePaste {
+                    id,
+                    plain_text: true,
+                    transform: None,
+                    target_hwnd: state.last_foreground,
+                    update_order: state.config.update_order_on_paste,
+                });
+            }
+        }
+        PopupKeyAction::SpecialPaste => {
+            state.popup.special_paste_open = !state.popup.special_paste_open;
+            state.popup.move_picker_open = false;
+            state.popup.group_prompt = None;
+            let (w, h) = client_size(state.popup_hwnd);
+            state.popup.clamp_selection(w, h);
+            queue_visible_popup_thumbs(state);
+            invalidate(state.popup_hwnd);
+        }
+        PopupKeyAction::PasteFormat => {
+            if let Some(id) = state.popup.selected_row().map(|r| r.id) {
+                state.worker.send(WorkerJob::LoadPasteFormats(id));
+            }
+        }
+        PopupKeyAction::Compare => {
+            let ids = state.popup.selected_ids();
+            if ids.len() >= 2 {
+                state.worker.send(WorkerJob::LoadCompare {
+                    left: ids[0],
+                    right: ids[1],
+                });
+            } else {
+                state.popup.status_hint =
+                    Some("Select 2 clips (Shift+Click / Ctrl+Click), then Compare".to_string());
+                invalidate(state.popup_hwnd);
+            }
+        }
+        PopupKeyAction::Properties => open_properties_for_selected(state),
+        PopupKeyAction::ToggleGroups => {
+            state.popup.groups_open = !state.popup.groups_open;
+            state.config.groups_bar_open = Some(state.popup.groups_open);
+            let _ = state.config.save(&state.config_path);
+            state.popup.move_picker_open = false;
+            state.popup.group_prompt = None;
+            let (w, h) = client_size(state.popup_hwnd);
+            state.popup.clamp_selection(w, h);
+            queue_visible_popup_thumbs(state);
+            invalidate(state.popup_hwnd);
+        }
+        PopupKeyAction::MoveToGroup => {
+            if state.popup.selected_row().is_some() {
+                state.popup.move_picker_open = !state.popup.move_picker_open;
+                if state.popup.move_picker_open && state.popup.groups.is_empty() {
+                    state.popup.status_hint =
+                        Some("No groups yet — press New Group to create".to_string());
+                }
+                invalidate(state.popup_hwnd);
+            }
+        }
+        PopupKeyAction::NewGroupSel => {
+            let assign_clip = state.popup.selected_row().map(|r| r.id);
+            open_group_prompt(state, assign_clip);
+        }
+        PopupKeyAction::NewGroupEmpty => open_group_prompt(state, None),
+        PopupKeyAction::TogglePin => toggle_selected_pin(state),
+        PopupKeyAction::ExportClip => {
+            if let Some(id) = state.popup.selected_row().map(|r| r.id) {
+                state.worker.send(WorkerJob::ExportClip(id));
+            }
+        }
+        PopupKeyAction::CopyOnly => {
+            if let Some(row) = state.popup.selected_row() {
+                state.worker.send(WorkerJob::CopyOnly { id: row.id });
+            }
+        }
+        PopupKeyAction::SelectAll => {
+            if !state.popup.query.is_empty() {
+                return false;
+            }
+            state.popup.select_all();
+            invalidate(state.popup_hwnd);
+        }
+        PopupKeyAction::UndoDelete => undo_last_delete(state),
+        PopupKeyAction::DeleteClip => {
+            if state.config.confirm_delete {
+                state.pending_delete_confirm = true;
+            } else {
+                delete_selected_popup_clip(state);
+            }
+        }
+        PopupKeyAction::KeepOnTop => {
+            state.popup.always_on_top = !state.popup.always_on_top;
+            let z = if state.popup.always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            unsafe {
+                SetWindowPos(
+                    state.popup_hwnd.as_raw(),
+                    z,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            invalidate(state.popup_hwnd);
+        }
+        PopupKeyAction::OpenStorage => show_storage(state),
+    }
+    true
+}
+
 fn confirm_and_delete_popup_if_pending(hwnd: HWND) {
     let mut info = None;
     with_app(|state| {
@@ -3419,52 +3647,30 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_SYSKEYDOWN => {
             let vk = wparam as u16;
-            if vk == u16::from(b'P') {
-                with_app(|state| {
-                    state.popup.special_paste_open = !state.popup.special_paste_open;
-                    state.popup.move_picker_open = false;
-                    state.popup.group_prompt = None;
-                    let (w, h) = client_size(state.popup_hwnd);
-                    state.popup.clamp_selection(w, h);
-                    queue_visible_popup_thumbs(state);
-                    invalidate(state.popup_hwnd);
-                });
-                return 0;
+            let mods = held_modifiers() & !MOD_WIN;
+            let mut handled = false;
+            with_app(|state| {
+                if state.popup.group_prompt.is_some() {
+                    return;
+                }
+                if let Some(action) =
+                    match_popup_key_action(&state.config.quick_paste_keys, mods, vk)
+                {
+                    handled = execute_popup_key_action(state, action);
+                }
+            });
+            confirm_and_delete_popup_if_pending(hwnd);
+            if handled {
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
-            if vk == VK_RETURN {
-                with_app(open_properties_for_selected);
-                return 0;
-            }
-            if vk == u16::from(b'F') {
-                with_app(|state| {
-                    if let Some(id) = state.popup.selected_row().map(|r| r.id) {
-                        state.worker.send(WorkerJob::LoadPasteFormats(id));
-                    }
-                });
-                return 0;
-            }
-            if vk == u16::from(b'D') {
-                with_app(|state| {
-                    let ids = state.popup.selected_ids();
-                    if ids.len() >= 2 {
-                        state.worker.send(WorkerJob::LoadCompare {
-                            left: ids[0],
-                            right: ids[1],
-                        });
-                    } else {
-                        state.popup.status_hint =
-                            Some("Select 2 clips (Shift+Click / Ctrl+Click), then Alt+D".to_string());
-                        invalidate(state.popup_hwnd);
-                    }
-                });
-                return 0;
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_KEYDOWN => {
             let vk = wparam as u16;
             let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
             let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
+            let mods = held_modifiers() & !MOD_WIN;
             with_app(|state| {
                 if state.popup.group_prompt.is_some() {
                     match vk {
@@ -3505,6 +3711,12 @@ unsafe extern "system" fn popup_wnd_proc(
                     }
                     return;
                 }
+                if let Some(action) =
+                    match_popup_key_action(&state.config.quick_paste_keys, mods, vk)
+                    && execute_popup_key_action(state, action)
+                {
+                    return;
+                }
                 match vk {
                 VK_ESCAPE => {
                     if state.popup.special_paste_open {
@@ -3521,51 +3733,6 @@ unsafe extern "system" fn popup_wnd_proc(
                         refresh_popup_results(state);
                     } else {
                         hide_popup(state);
-                    }
-                }
-                VK_F3 => toggle_preview_pane(state),
-                VK_F7 => {
-                    let assign_clip = if ctrl {
-                        None
-                    } else {
-                        state.popup.selected_row().map(|r| r.id)
-                    };
-                    open_group_prompt(state, assign_clip);
-                }
-                key if ctrl && key == u16::from(b'G') => {
-                    state.popup.groups_open = !state.popup.groups_open;
-                    state.config.groups_bar_open = Some(state.popup.groups_open);
-                    let _ = state.config.save(&state.config_path);
-                    state.popup.move_picker_open = false;
-                    state.popup.group_prompt = None;
-                    let (w, h) = client_size(state.popup_hwnd);
-                    state.popup.clamp_selection(w, h);
-                    queue_visible_popup_thumbs(state);
-                    invalidate(state.popup_hwnd);
-                }
-                key if ctrl && key == u16::from(b'P') => toggle_selected_pin(state),
-                key if ctrl && key == u16::from(b'A') && state.popup.query.is_empty() => {
-                    state.popup.select_all();
-                    invalidate(state.popup_hwnd);
-                }
-                key if ctrl && key == u16::from(b'C') => {
-                    if let Some(row) = state.popup.selected_row() {
-                        state.worker.send(WorkerJob::CopyOnly { id: row.id });
-                    }
-                }
-                key if ctrl && key == u16::from(b'S') => {
-                    if let Some(id) = state.popup.selected_row().map(|r| r.id) {
-                        state.worker.send(WorkerJob::ExportClip(id));
-                    }
-                }
-                key if ctrl && key == u16::from(b'M') => {
-                    if state.popup.selected_row().is_some() {
-                        state.popup.move_picker_open = !state.popup.move_picker_open;
-                        if state.popup.move_picker_open && state.popup.groups.is_empty() {
-                            state.popup.status_hint =
-                                Some("No groups yet — press F7 to create".to_string());
-                        }
-                        invalidate(state.popup_hwnd);
                     }
                 }
                 VK_UP => {
@@ -3642,15 +3809,8 @@ unsafe extern "system" fn popup_wnd_proc(
                         });
                     }
                 }
-                VK_DELETE => {
-                    if state.config.confirm_delete {
-                        state.pending_delete_confirm = true;
-                    } else {
-                        delete_selected_popup_clip(state);
-                    }
-                }
-                key if ctrl && key == u16::from(b'Z') => undo_last_delete(state),
                 key if ctrl
+                    && state.config.enable_ctrl_num_paste
                     && state.popup.should_show_slots()
                     && quick_slot_index_for_vk(key).is_some() =>
                 {
@@ -3665,26 +3825,6 @@ unsafe extern "system" fn popup_wnd_proc(
                             update_order: state.config.update_order_on_paste,
                         });
                     }
-                }
-                VK_SPACE if ctrl => {
-                    state.popup.always_on_top = !state.popup.always_on_top;
-                    let z = if state.popup.always_on_top {
-                        HWND_TOPMOST
-                    } else {
-                        HWND_NOTOPMOST
-                    };
-                    unsafe {
-                        SetWindowPos(
-                            state.popup_hwnd.as_raw(),
-                            z,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
-                    }
-                    invalidate(state.popup_hwnd);
                 }
                 VK_BACK => {
                     if state.popup.query.is_empty()
@@ -4693,7 +4833,8 @@ unsafe extern "system" fn settings_wnd_proc(
                         Some(
                             SettingsHit::IncludedAppsInput
                             | SettingsHit::ExcludedAppsInput
-                            | SettingsHit::CustomFormatInput,
+                            | SettingsHit::CustomFormatInput
+                            | SettingsHit::PerAppExeInput,
                         ) => IDC_IBEAM,
                         Some(_) => IDC_HAND,
                         None => IDC_ARROW,
@@ -4747,6 +4888,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     match hit {
                         SettingsHit::Tab(tab) => {
                             state.settings.active_tab = tab;
+                            if tab == SettingsTab::Shortcuts {
+                                state.settings.shortcuts_page = ShortcutsPage::Main;
+                            }
                             state.settings.hotkey_error = None;
                             if tab == SettingsTab::Types {
                                 state.settings.live_clipboard_formats =
@@ -4798,6 +4942,60 @@ unsafe extern "system" fn settings_wnd_proc(
                         SettingsHit::ToggleLastTenUseGroup => {
                             state.settings.last_ten_use_active_group =
                                 !state.settings.last_ten_use_active_group;
+                        }
+                        SettingsHit::OpenPerAppPaste => {
+                            state.settings.shortcuts_page = ShortcutsPage::PerAppPaste;
+                            state.settings.hotkey_error = None;
+                        }
+                        SettingsHit::OpenQuickPasteKeys => {
+                            state.settings.shortcuts_page = ShortcutsPage::QuickPasteKeys;
+                            state.settings.hotkey_error = None;
+                        }
+                        SettingsHit::BackToShortcuts => {
+                            state.settings.shortcuts_page = ShortcutsPage::Main;
+                            state.settings.hotkey_error = None;
+                        }
+                        SettingsHit::PerAppExeInput => {
+                            state.settings.active_field = Some(SettingsField::PerAppExe);
+                            reset_caret_blink(state);
+                        }
+                        SettingsHit::AddPerAppPaste => {
+                            let exe = state.settings.per_app_exe_draft.clone();
+                            let combo = state.settings.per_app_combo_draft.clone();
+                            if parse_key_combo(combo.trim()).is_some()
+                                && state.settings.upsert_per_app_paste(&exe, &combo)
+                            {
+                                state.settings.per_app_exe_draft.clear();
+                                state.settings.per_app_combo_draft.clear();
+                                state.settings.hotkey_error = None;
+                            } else {
+                                state.settings.hotkey_error = Some(
+                                    "Enter an executable name and record a paste shortcut."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        SettingsHit::RemovePerAppPaste(idx) => {
+                            if idx < state.settings.per_app_entries.len() {
+                                state.settings.per_app_entries.remove(idx);
+                            }
+                        }
+                        SettingsHit::ApplyPerAppPreset(idx) => {
+                            if let Some(&(exe, combo)) = PER_APP_PRESETS.get(idx) {
+                                state.settings.upsert_per_app_paste(exe, combo);
+                                state.settings.hotkey_error = None;
+                            }
+                        }
+                        SettingsHit::ToggleShowSlotNumbers => {
+                            state.settings.show_slot_numbers = !state.settings.show_slot_numbers;
+                        }
+                        SettingsHit::ToggleEnableCtrlNumPaste => {
+                            state.settings.enable_ctrl_num_paste =
+                                !state.settings.enable_ctrl_num_paste;
+                        }
+                        SettingsHit::ResetQuickPasteKeys => {
+                            state.settings.reset_popup_keys();
+                            state.settings.hotkey_error = None;
                         }
                         SettingsHit::CycleMaxClips => state.settings.cycle_max_clips(),
                         SettingsHit::CycleMaxBytes => state.settings.cycle_max_bytes(),
@@ -4914,19 +5112,45 @@ unsafe extern "system" fn settings_wnd_proc(
                         return;
                     }
                     let mods = held | if state.settings.recording_win { MOD_WIN } else { 0 };
+                    let is_local_slot =
+                        matches!(slot, HotkeySlot::PerAppDraft | HotkeySlot::PopupKey(_));
                     if let Some(label) = format_hotkey(mods, vk) {
                         let is_fn_key = (0x70..=0x7B).contains(&vk);
-                        if mods != 0 || is_fn_key {
+                        let is_safe_bare = matches!(vk, VK_DELETE | VK_INSERT);
+                        let valid = mods != 0 || is_fn_key || (is_local_slot && is_safe_bare);
+                        if valid {
                             state.settings.set_slot_value(slot, label);
                             state.settings.hotkey_error = None;
                             stop_hotkey_recording(state);
                         } else {
-                            state.settings.hotkey_error =
-                                Some("Use Ctrl, Shift, Alt, Win, or F1–F12".to_string());
+                            state.settings.hotkey_error = Some(if is_local_slot {
+                                "Use Ctrl, Shift, Alt, F1–F12, Insert, or Delete".to_string()
+                            } else {
+                                "Use Ctrl, Shift, Alt, Win, or F1–F12".to_string()
+                            });
                         }
                     } else {
                         update_live_hotkey_preview(state);
                     }
+                    invalidate(state.settings_hwnd);
+                } else if msg == WM_KEYDOWN
+                    && vk == VK_RETURN
+                    && state.settings.active_field == Some(SettingsField::PerAppExe)
+                {
+                    handled = true;
+                    let exe = state.settings.per_app_exe_draft.clone();
+                    let combo = state.settings.per_app_combo_draft.clone();
+                    if !exe.trim().is_empty() && combo.trim().is_empty() {
+                        state.settings.active_field = None;
+                        start_hotkey_recording(state, HotkeySlot::PerAppDraft, Some(false));
+                    } else if parse_key_combo(combo.trim()).is_some()
+                        && state.settings.upsert_per_app_paste(&exe, &combo)
+                    {
+                        state.settings.per_app_exe_draft.clear();
+                        state.settings.per_app_combo_draft.clear();
+                        state.settings.hotkey_error = None;
+                    }
+                    reset_caret_blink(state);
                     invalidate(state.settings_hwnd);
                 } else if msg == WM_KEYDOWN && vk == VK_RETURN
                     && state.settings.active_field == Some(SettingsField::CustomFormat)
@@ -4951,16 +5175,29 @@ unsafe extern "system" fn settings_wnd_proc(
                             SettingsField::CustomFormat => {
                                 state.settings.custom_format_draft.pop();
                             }
+                            SettingsField::PerAppExe => {
+                                state.settings.per_app_exe_draft.pop();
+                            }
                         }
                         reset_caret_blink(state);
                         invalidate(state.settings_hwnd);
                     }
                 } else if msg == WM_KEYDOWN && vk == VK_ESCAPE {
                     handled = true;
-                    state.settings.active_field = None;
-                    state.settings.hovered = None;
-                    sync_caret_timer(state);
-                    unsafe { ShowWindow(hwnd, SW_HIDE) };
+                    if state.settings.active_tab == SettingsTab::Shortcuts
+                        && state.settings.shortcuts_page != ShortcutsPage::Main
+                    {
+                        state.settings.shortcuts_page = ShortcutsPage::Main;
+                        state.settings.active_field = None;
+                        state.settings.hotkey_error = None;
+                        sync_caret_timer(state);
+                        invalidate(state.settings_hwnd);
+                    } else {
+                        state.settings.active_field = None;
+                        state.settings.hovered = None;
+                        sync_caret_timer(state);
+                        unsafe { ShowWindow(hwnd, SW_HIDE) };
+                    }
                 }
             });
             if handled {
@@ -4998,6 +5235,9 @@ unsafe extern "system" fn settings_wnd_proc(
                             SettingsField::ExcludedApps => state.settings.excluded_apps.push(ch),
                             SettingsField::CustomFormat => {
                                 state.settings.custom_format_draft.push(ch);
+                            }
+                            SettingsField::PerAppExe => {
+                                state.settings.per_app_exe_draft.push(ch);
                             }
                         }
                         reset_caret_blink(state);
