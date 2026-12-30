@@ -4,14 +4,14 @@ use diptych_core::{ClipId, ClipKind, GroupId, TextTransform, format_bytes};
 
 use crate::theme::spacing;
 
-pub const POPUP_COMPACT_WIDTH: f32 = 376.0;
-pub const POPUP_EXPANDED_WIDTH: f32 = 760.0;
+pub const POPUP_COMPACT_WIDTH: f32 = 300.0;
+pub const POPUP_EXPANDED_WIDTH: f32 = 600.0;
 pub const POPUP_PREVIEW_EXTRA: f32 = POPUP_EXPANDED_WIDTH - POPUP_COMPACT_WIDTH;
-pub const POPUP_MIN_WIDTH: f32 = 320.0;
+pub const POPUP_MIN_WIDTH: f32 = 260.0;
 pub const POPUP_MAX_WIDTH: f32 = 720.0;
-pub const POPUP_MIN_HEIGHT: f32 = 260.0;
+pub const POPUP_MIN_HEIGHT: f32 = 240.0;
 pub const POPUP_MAX_HEIGHT: f32 = 760.0;
-pub const POPUP_CORE_HEIGHT: f32 = 340.0;
+pub const POPUP_CORE_HEIGHT: f32 = 272.0;
 pub const POPUP_CHIP_ROW_HEIGHT: f32 = 28.0;
 pub const POPUP_GROUP_BAR_HEIGHT: f32 = 28.0;
 pub const POPUP_HEIGHT: f32 = POPUP_CORE_HEIGHT + POPUP_CHIP_ROW_HEIGHT;
@@ -939,15 +939,15 @@ pub fn popup_preview_rect(width: f32, height: f32, preview_open: bool) -> RectF 
 
 #[must_use]
 pub fn popup_chip_rects() -> Vec<(FilterChip, RectF)> {
-    let mut x = spacing::SM + 2.0;
+    let mut x = spacing::SM;
     let top = 45.0;
     let bottom = 67.0;
     FilterChip::ALL
         .into_iter()
         .map(|chip| {
-            let w = (chip.label().len() as f32 * 7.2 + 18.0).max(40.0);
+            let w = (chip.label().len() as f32 * 7.0 + 14.0).max(36.0);
             let rect = RectF::new(x, top, x + w, bottom);
-            x += w + 5.0;
+            x += w + 4.0;
             (chip, rect)
         })
         .collect()
@@ -1370,14 +1370,14 @@ pub const COMPARE_HEIGHT: f32 = 440.0;
 pub const COMPARE_HEADER_HEIGHT: f32 = 46.0;
 pub const COMPARE_LINE_HEIGHT: f32 = 20.0;
 
-pub const TOOLTIP_MIN_WIDTH: f32 = 220.0;
-pub const TOOLTIP_MAX_WIDTH: f32 = 436.0;
-pub const TOOLTIP_MIN_HEIGHT: f32 = 64.0;
-pub const TOOLTIP_MAX_IMAGE_W: f32 = 412.0;
-pub const TOOLTIP_MAX_IMAGE_H: f32 = 276.0;
-pub const TOOLTIP_MAX_TEXT_H: f32 = 260.0;
-pub const TOOLTIP_FOOTER_HEIGHT: f32 = 24.0;
-pub const TOOLTIP_PAD: f32 = 10.0;
+pub const TOOLTIP_MIN_WIDTH: f32 = 180.0;
+pub const TOOLTIP_MAX_WIDTH: f32 = 300.0;
+pub const TOOLTIP_MIN_HEIGHT: f32 = 56.0;
+pub const TOOLTIP_MAX_IMAGE_W: f32 = 280.0;
+pub const TOOLTIP_MAX_IMAGE_H: f32 = 190.0;
+pub const TOOLTIP_MAX_TEXT_H: f32 = 180.0;
+pub const TOOLTIP_FOOTER_HEIGHT: f32 = 22.0;
+pub const TOOLTIP_PAD: f32 = 8.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct TooltipState {
@@ -2782,7 +2782,7 @@ mod tests {
     #[test]
     fn header_drag_excludes_search_and_chips() {
         assert!(is_popup_header_drag(POPUP_COMPACT_WIDTH, 16.0, 18.0));
-        assert!(is_popup_header_drag(POPUP_COMPACT_WIDTH, 340.0, 56.0));
+        assert!(is_popup_header_drag(POPUP_COMPACT_WIDTH, POPUP_COMPACT_WIDTH - 4.0, 56.0));
         assert!(!is_popup_header_drag(POPUP_COMPACT_WIDTH, 160.0, 20.0));
         let first_chip = popup_chip_rects()[0].1;
         assert!(!is_popup_header_drag(
