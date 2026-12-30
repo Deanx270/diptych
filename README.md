@@ -14,7 +14,7 @@ Fast, lossless, local-only clipboard manager for Windows 10/11 (x64). Native Win
 2. Press ``Ctrl+` `` to open the popup (or click the tray icon).
 3. Press `Enter` to paste, `Shift+Enter` for plain text, or `Esc` to close.
 
-**Portable mode:** Place an empty `config.toml` next to `diptych.exe` to store config alongside the binary and data in `.\data\diptych.db`.
+**Portable mode:** Place an empty `config.toml` next to `diptych.exe` to store config alongside the binary and data in `.\data\diptych.db`. Enable **Show in Start Menu** in **Settings → General** if you want Diptych to appear in Windows Search.
 
 Default paths otherwise:
 - Config: `%APPDATA%\Diptych\config.toml`

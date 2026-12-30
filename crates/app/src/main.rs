@@ -17,12 +17,13 @@ use diptych_platform_win32::{
     HotkeySpec, OleGuard, PopupAnchorMode, RegisteredFormats, SingleInstanceGuard, TrayIcon,
     WindowHandle, accept_file_drops, add_clipboard_listener, build_hdrop_bytes,
     clamp_window_to_monitor, drag_threshold, extract_dropped_files, flush_ole_clipboard,
-    format_hotkey, format_modifier_prefix, is_system_dark_mode, list_current_clipboard_formats,
-    parse_global_hotkey, parse_key_combo, pick_folder, pick_open_file,
-    position_popup_with_previous, process_name_for_hwnd, read_clipboard_clip, register_global_hotkey, register_taskbar_created_msg,
-    remove_clipboard_listener, resolve_write_format_id, restore_foreground, send_ctrl_v,
-    send_key_combo, set_autostart, set_window_opacity, start_ole_drag, to_wide_null,
-    trim_working_set, unregister_global_hotkey, write_clipboard_formats,
+    format_hotkey, format_modifier_prefix, has_start_menu_shortcut, is_system_dark_mode,
+    list_current_clipboard_formats, parse_global_hotkey, parse_key_combo, pick_folder,
+    pick_open_file, position_popup_with_previous, process_name_for_hwnd, read_clipboard_clip,
+    register_global_hotkey, register_taskbar_created_msg, remove_clipboard_listener,
+    resolve_write_format_id, restore_foreground, send_ctrl_v, send_key_combo, set_autostart,
+    set_start_menu_shortcut, set_window_opacity, start_ole_drag, to_wide_null, trim_working_set,
+    unregister_global_hotkey, write_clipboard_formats,
 };
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
@@ -943,6 +944,7 @@ fn open_settings(state: &mut AppState) {
             .unwrap_or_else(|| "Segoe UI".to_string()),
         font_size: state.config.popup_font_size.unwrap_or(13.0),
         autostart: state.config.autostart,
+        show_in_start_menu: has_start_menu_shortcut("Diptych"),
         hide_on_hotkey_if_visible: state.config.hide_on_hotkey_if_visible,
         paste_after_select: state.config.paste_after_select,
         update_order_on_paste: state.config.update_order_on_paste,
@@ -1153,6 +1155,14 @@ fn save_settings(state: &mut AppState) {
 
     if let Ok(exe) = std::env::current_exe() {
         let _ = set_autostart(state.config.autostart, "Diptych", &exe);
+        if state.settings.show_in_start_menu != has_start_menu_shortcut("Diptych") {
+            let _ = set_start_menu_shortcut(
+                state.settings.show_in_start_menu,
+                "Diptych",
+                &exe,
+                "Diptych — Windows Clipboard Manager",
+            );
+        }
     }
     state.worker.send(WorkerJob::UpdatePolicies {
         format_policy: state.config.format_policy(),
@@ -4919,6 +4929,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         SettingsHit::ResetFont => state.settings.reset_font(),
                         SettingsHit::ToggleAutostart => {
                             state.settings.autostart = !state.settings.autostart;
+                        }
+                        SettingsHit::ToggleStartMenu => {
+                            state.settings.show_in_start_menu = !state.settings.show_in_start_menu;
                         }
                         SettingsHit::ToggleHideOnHotkey => {
                             state.settings.hide_on_hotkey_if_visible =
