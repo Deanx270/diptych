@@ -120,6 +120,39 @@ impl Drop for GlobalLockGuard {
     }
 }
 
+/// Lists the format names currently advertised on the Windows clipboard without reading payloads.
+#[must_use]
+pub fn list_current_clipboard_formats(
+    owner: WindowHandle,
+    formats: RegisteredFormats,
+) -> Vec<String> {
+    let Ok(_guard) = ClipboardGuard::open(owner) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut fmt_id = 0u32;
+    loop {
+        // SAFETY: Clipboard is held open by `_guard`.
+        fmt_id = unsafe { EnumClipboardFormats(fmt_id) };
+        if fmt_id == 0 {
+            break;
+        }
+        if let Some(name) = clipboard_format_name(fmt_id, formats)
+            && !matches!(
+                name.as_str(),
+                FormatId::EXCLUDE_MONITOR
+                    | FormatId::CAN_INCLUDE_HISTORY
+                    | FormatId::DIPTYCH_IGNORE
+                    | LEGACY_VIEWER_IGNORE
+            )
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
 pub fn read_clipboard_clip(
     owner: WindowHandle,
     formats: RegisteredFormats,
