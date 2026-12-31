@@ -31,7 +31,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME,
+    NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -529,6 +530,8 @@ pub fn set_autostart(enabled: bool, value_name: &str, exe_path: &Path) -> Result
     Ok(())
 }
 
+pub const TRAY_BALLOON_CLICK: u32 = NIN_BALLOONUSERCLICK;
+
 pub struct TrayIcon {
     data: NOTIFYICONDATAW,
     added: bool,
@@ -560,7 +563,7 @@ impl TrayIcon {
             hIcon: icon,
             ..Default::default()
         };
-        write_tip(&mut data.szTip, tooltip);
+        write_wide_fixed(&mut data.szTip, tooltip);
         // SAFETY: `data` is fully initialized with accurate `cbSize`.
         if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
             return Err(Win32Error::new("Shell_NotifyIconW(NIM_ADD)", unsafe {
@@ -572,10 +575,35 @@ impl TrayIcon {
 
     pub fn set_tooltip(&mut self, tooltip: &str) -> Result<(), Win32Error> {
         self.data.uFlags = NIF_TIP;
-        write_tip(&mut self.data.szTip, tooltip);
+        write_wide_fixed(&mut self.data.szTip, tooltip);
         // SAFETY: `self.data` remains valid while tray icon is registered.
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) } == 0 {
             return Err(Win32Error::new("Shell_NotifyIconW(NIM_MODIFY)", unsafe {
+                GetLastError()
+            }));
+        }
+        Ok(())
+    }
+
+    pub fn show_balloon(
+        &mut self,
+        title: &str,
+        body: &str,
+        icon: Option<HICON>,
+    ) -> Result<(), Win32Error> {
+        self.data.uFlags = NIF_INFO;
+        write_wide_fixed(&mut self.data.szInfoTitle, title);
+        write_wide_fixed(&mut self.data.szInfo, body);
+        if let Some(hicon) = icon {
+            self.data.hBalloonIcon = hicon;
+            self.data.dwInfoFlags = NIIF_USER | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+        } else {
+            self.data.hBalloonIcon = ptr::null_mut();
+            self.data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+        }
+        // SAFETY: `self.data` remains valid while tray icon is registered.
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) } == 0 {
+            return Err(Win32Error::new("Shell_NotifyIconW(NIF_INFO)", unsafe {
                 GetLastError()
             }));
         }
@@ -595,10 +623,20 @@ impl Drop for TrayIcon {
     }
 }
 
-fn write_tip(dst: &mut [u16; 128], text: &str) {
+fn write_wide_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
     dst.fill(0);
-    for (slot, unit) in dst.iter_mut().take(127).zip(text.encode_utf16()) {
-        *slot = unit;
+    if N == 0 {
+        return;
+    }
+    let mut i = 0;
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if i + encoded.len() >= N {
+            break;
+        }
+        dst[i..i + encoded.len()].copy_from_slice(encoded);
+        i += encoded.len();
     }
 }
 
@@ -656,5 +694,15 @@ mod tests {
     #[test]
     fn reads_system_theme_without_error() {
         let _ = is_system_dark_mode();
+    }
+
+    #[test]
+    fn write_wide_fixed_preserves_surrogate_pairs_and_null_terminator() {
+        let mut buf = [0xFFFFu16; 4];
+        write_wide_fixed(&mut buf, "a🦀b");
+        assert_eq!(buf, [u16::from(b'a'), 0xD83E, 0xDD80, 0]);
+        let mut small = [0xFFFFu16; 3];
+        write_wide_fixed(&mut small, "a🦀b");
+        assert_eq!(small, [u16::from(b'a'), 0, 0]);
     }
 }
