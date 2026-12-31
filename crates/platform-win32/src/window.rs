@@ -31,9 +31,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME,
-    NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_LARGE_ICON, NIIF_NOSOUND,
+    NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GWL_EXSTYLE, GetCursorPos, GetGUIThreadInfo, GetWindowLongPtrW,
@@ -594,13 +594,18 @@ impl TrayIcon {
         self.data.uFlags = NIF_INFO;
         write_wide_fixed(&mut self.data.szInfoTitle, title);
         write_wide_fixed(&mut self.data.szInfo, body);
+        let quiet = NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
         if let Some(hicon) = icon {
+            // `LoadIconW` returns `SM_CXICON` (large); omitting `NIIF_LARGE_ICON` fails on Win11 with error 1462.
             self.data.hBalloonIcon = hicon;
-            self.data.dwInfoFlags = NIIF_USER | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
-        } else {
-            self.data.hBalloonIcon = ptr::null_mut();
-            self.data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+            self.data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | quiet;
+            // SAFETY: `self.data` remains valid while tray icon is registered.
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) } != 0 {
+                return Ok(());
+            }
         }
+        self.data.hBalloonIcon = ptr::null_mut();
+        self.data.dwInfoFlags = NIIF_INFO | quiet;
         // SAFETY: `self.data` remains valid while tray icon is registered.
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) } == 0 {
             return Err(Win32Error::new("Shell_NotifyIconW(NIF_INFO)", unsafe {
