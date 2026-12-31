@@ -217,6 +217,7 @@ pub struct AppConfig {
     pub sort_ascending: bool,
     pub show_pasted_indicator: bool,
     pub show_hover_tooltip: bool,
+    pub show_startup_notification: bool,
     pub popup_font_family: Option<String>,
     pub popup_font_size: Option<f32>,
     pub stats_copies: u64,
@@ -271,6 +272,7 @@ impl Default for AppConfig {
             sort_ascending: false,
             show_pasted_indicator: false,
             show_hover_tooltip: true,
+            show_startup_notification: true,
             popup_font_family: None,
             popup_font_size: None,
             stats_copies: 0,
@@ -458,6 +460,7 @@ mod tests {
         let cfg: AppConfig = toml::from_str("hotkey = \"Ctrl+/\"\n").unwrap();
         assert_eq!(cfg.hotkey, "Ctrl+/");
         assert!(cfg.last_ten_send_paste);
+        assert!(cfg.show_startup_notification);
         assert!(!cfg.last_ten_update_order);
         assert!(!cfg.last_ten_use_active_group);
         assert!(cfg.last_ten_slot(0).is_none());

@@ -16,7 +16,8 @@ use diptych_core::{
     SearchMode, TextTransform, UndoQueue, format_bytes,
 };
 use diptych_platform_win32::{
-    HotkeySpec, OleGuard, PopupAnchorMode, RegisteredFormats, SingleInstanceGuard, TrayIcon,
+    HotkeySpec, OleGuard, PopupAnchorMode, RegisteredFormats, SingleInstanceGuard,
+    TRAY_BALLOON_CLICK, TrayIcon,
     WindowHandle, accept_file_drops, add_clipboard_listener, attach_parent_console,
     build_hdrop_bytes,
     clamp_window_to_monitor, drag_threshold, extract_dropped_files, flush_ole_clipboard,
@@ -515,6 +516,7 @@ fn main() {
         register_all_hotkeys(msg_hwnd, &config);
 
     let icon = load_app_icon();
+    let should_notify = config.show_startup_notification;
     let tooltip = tray_tooltip(&active_hotkey, hotkey_warning.is_some());
     let tray = TrayIcon::add(msg_hwnd, TRAY_ID, WM_TRAY_CALLBACK, icon, &tooltip).ok();
 
@@ -580,6 +582,16 @@ fn main() {
 
     if open_on_start {
         with_app(|state| show_popup(state, state.config.placement.into()));
+    } else if should_notify {
+        with_app(|state| {
+            let body = startup_notification_body(
+                &state.active_hotkey.label,
+                state.hotkey_warning.is_some(),
+            );
+            if let Some(tray) = state.tray.as_mut() {
+                let _ = tray.show_balloon("Diptych is running", &body, Some(icon));
+            }
+        });
     }
 
     let mut msg = MSG::default();
@@ -904,6 +916,14 @@ fn tray_tooltip(spec: &HotkeySpec, conflict: bool) -> String {
         format!("Diptych — {} in use (click to open)", spec.label)
     } else {
         format!("Diptych — Clipboard Manager ({})", spec.label)
+    }
+}
+
+fn startup_notification_body(hotkey_label: &str, conflict: bool) -> String {
+    if conflict {
+        format!("{hotkey_label} is already in use — click the tray icon or rebind in Settings.")
+    } else {
+        format!("Press {hotkey_label} or click the tray icon to open.")
     }
 }
 
@@ -3620,7 +3640,7 @@ unsafe extern "system" fn msg_wnd_proc(
             let ev = (lparam as u32) & 0xffff;
             if ev == WM_RBUTTONUP {
                 with_app(show_tray_menu);
-            } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+            } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK || ev == TRAY_BALLOON_CLICK {
                 with_app(|state| show_popup(state, PopupAnchorMode::Cursor));
             }
             0

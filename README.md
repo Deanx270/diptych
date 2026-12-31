@@ -93,6 +93,7 @@ popup_opacity_pct = 100           # 60..100
 sort_ascending = false
 show_pasted_indicator = false
 show_hover_tooltip = true
+show_startup_notification = true
 show_slot_numbers = true
 enable_ctrl_num_paste = true
 confirm_delete = false
