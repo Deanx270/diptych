@@ -7,8 +7,8 @@ pub mod state;
 pub mod theme;
 
 pub use d2d::{
-    D2dResources, TextAlign, TextStyle, apply_dwm_chrome, create_bitmap_from_png,
-    decode_png_premul_bgra, measure_text_width, measure_wrapped_text_size,
+    D2dResources, TextAlign, TextStyle, apply_dwm_chrome, byte_for_point_x, caret_x_for_byte,
+    create_bitmap_from_png, decode_png_premul_bgra, measure_text_width, measure_wrapped_text_size,
 };
 pub use diff::{DiffKind, DiffLine, compute_line_diff};
 pub use render::{
@@ -31,10 +31,10 @@ pub use state::{
     SettingsHit, SettingsState, SettingsTab, ShortcutsPage, StorageAgeFilter, StorageChip,
     StorageHit, StorageRow, StorageSortChoice, StorageState, TOOLTIP_FOOTER_HEIGHT,
     TOOLTIP_MAX_IMAGE_H, TOOLTIP_MAX_IMAGE_W, TOOLTIP_MAX_TEXT_H, TOOLTIP_MAX_WIDTH,
-    TOOLTIP_MIN_HEIGHT, TOOLTIP_MIN_WIDTH, TOOLTIP_PAD, TooltipState, is_popup_header_drag,
+    TOOLTIP_MIN_HEIGHT, TOOLTIP_MIN_WIDTH, TOOLTIP_PAD, TextInputCursor, TooltipState, is_popup_header_drag,
     popup_chip_rects, popup_list_rect, popup_list_rect_for, popup_paste_button_rect,
     popup_preview_rect, popup_preview_toggle_rect, popup_search_clear_rect, popup_search_rect,
-    popup_storage_link_rect, quick_slot_index_for_vk, quick_slot_label, storage_chip_rects,
+    popup_search_text_rect, popup_storage_link_rect, quick_slot_index_for_vk, quick_slot_label, storage_chip_rects,
     storage_delete_button_rect, storage_select_visible_rect, storage_undo_button_rect,
 };
 pub use theme::{ColorRgba, ThemeMode, ThemePalette, contrast_ratio, font_sizes, radii, spacing};

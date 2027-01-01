@@ -7,8 +7,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 
 use crate::d2d::{
-    D2dResources, TextAlign, TextStyle, colorf, d2d_rect, draw_line, draw_text, fill_rect,
-    fill_round, measure_text_width, pop_clip, push_clip, stroke_round, with_frame_brush,
+    D2dResources, TextAlign, TextStyle, caret_x_for_byte, colorf, d2d_rect, draw_line, draw_text,
+    fill_rect, fill_round, measure_text_width, pop_clip, push_clip, stroke_round, with_frame_brush,
 };
 use crate::diff::DiffKind;
 use crate::state::{
@@ -22,7 +22,8 @@ use crate::state::{
     SettingsTab, ShortcutsPage, StorageChip, StorageHit, StorageState, TOOLTIP_FOOTER_HEIGHT,
     TOOLTIP_PAD, TYPES_VISIBLE_ROWS, TooltipState,
     popup_chip_rects, popup_list_rect_for, popup_paste_button_rect, popup_preview_rect,
-    popup_preview_toggle_rect, popup_search_clear_rect, popup_search_rect, popup_storage_link_rect,
+    popup_preview_toggle_rect, popup_search_clear_rect, popup_search_rect, popup_search_text_rect,
+    popup_storage_link_rect,
     properties_cancel_rect, properties_group_rect, properties_pin_rect, properties_save_paste_rect,
     properties_save_rect, properties_text_rect, quick_slot_label, settings_buffer_slots,
     settings_cancel_rect, settings_clip_fmt_add_rects, settings_clip_fmt_refresh_rect,
@@ -117,40 +118,103 @@ fn render_popup_inner(
     );
 
     let has_query = !state.query.is_empty();
-    let right_pad = match (has_query, state.always_on_top) {
-        (true, true) => 68.0,
-        (true, false) => 30.0,
-        (false, true) => 46.0,
-        (false, false) => 10.0,
-    };
-    let text_right = (search_rect.right - right_pad).max(search_rect.left + 20.0);
-    let (search_text, search_color) = if has_query {
-        (state.query.as_str(), palette.text_primary)
-    } else {
-        ("Search...", palette.text_muted)
-    };
-    draw_text(
-        target,
-        res,
-        search_text,
-        RectF::new(
-            search_rect.left + 10.0,
-            search_rect.top,
-            text_right,
-            search_rect.bottom,
-        ),
-        TextStyle::Input,
-        TextAlign::Leading,
-        search_color,
-    );
-    if state.search_focused && state.caret_visible {
-        let query_w = measure_text_width(res, &state.query, TextStyle::Input);
-        let caret_x = (search_rect.left + 10.0 + query_w).clamp(search_rect.left + 10.0, text_right - 1.5);
-        fill_rect(
+    let view_rect = popup_search_text_rect(width, has_query, state.always_on_top);
+    if !has_query {
+        draw_text(
             target,
-            RectF::new(caret_x, search_rect.top + 7.0, caret_x + 1.5, search_rect.bottom - 7.0),
-            palette.accent_ring,
+            res,
+            "Search...",
+            view_rect,
+            TextStyle::Input,
+            TextAlign::Leading,
+            palette.text_muted,
         );
+        if state.search_focused && state.caret_visible {
+            fill_rect(
+                target,
+                RectF::new(
+                    view_rect.left,
+                    search_rect.top + 7.0,
+                    view_rect.left + 1.5,
+                    search_rect.bottom - 7.0,
+                ),
+                palette.accent_ring,
+            );
+        }
+    } else {
+        let scroll_x = state.search_edit.scroll_x.max(0.0);
+        let draw_left = view_rect.left - scroll_x;
+        let full_rect = RectF::new(
+            draw_left,
+            search_rect.top,
+            draw_left + 8192.0,
+            search_rect.bottom,
+        );
+        let sel_span = state
+            .search_edit
+            .selection_range(&state.query)
+            .map(|(s, e)| {
+                let x0 = (draw_left + caret_x_for_byte(res, &state.query, s, TextStyle::Input))
+                    .max(view_rect.left);
+                let x1 = (draw_left + caret_x_for_byte(res, &state.query, e, TextStyle::Input))
+                    .min(view_rect.right);
+                (x0, x1)
+            });
+        push_clip(target, view_rect);
+        if let Some((x0, x1)) = sel_span
+            && x1 > x0
+        {
+            fill_rect(
+                target,
+                RectF::new(x0, search_rect.top + 5.0, x1, search_rect.bottom - 5.0),
+                palette.accent_solid,
+            );
+        }
+        draw_text(
+            target,
+            res,
+            state.query.as_str(),
+            full_rect,
+            TextStyle::Input,
+            TextAlign::Leading,
+            palette.text_primary,
+        );
+        if let Some((x0, x1)) = sel_span
+            && x1 > x0
+        {
+            push_clip(target, RectF::new(x0, search_rect.top, x1, search_rect.bottom));
+            draw_text(
+                target,
+                res,
+                state.query.as_str(),
+                full_rect,
+                TextStyle::Input,
+                TextAlign::Leading,
+                palette.on_accent,
+            );
+            pop_clip(target);
+        }
+        if state.search_focused && state.caret_visible && sel_span.is_none() {
+            let raw_cx = draw_left
+                + caret_x_for_byte(
+                    res,
+                    &state.query,
+                    state.search_edit.caret,
+                    TextStyle::Input,
+                );
+            let caret_x = raw_cx.clamp(view_rect.left, view_rect.right - 1.5);
+            fill_rect(
+                target,
+                RectF::new(
+                    caret_x,
+                    search_rect.top + 7.0,
+                    caret_x + 1.5,
+                    search_rect.bottom - 7.0,
+                ),
+                palette.accent_ring,
+            );
+        }
+        pop_clip(target);
     }
     if has_query {
         let clear_rect = popup_search_clear_rect(width);

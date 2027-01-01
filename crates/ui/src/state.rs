@@ -289,9 +289,338 @@ pub enum PopupHit {
     StorageLink,
 }
 
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct TextInputCursor {
+    pub caret: usize,
+    pub anchor: usize,
+    pub scroll_x: f32,
+    pub dragging: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Whitespace,
+    Word,
+    Punct,
+}
+
+fn char_class(ch: char) -> CharClass {
+    if ch.is_whitespace() {
+        CharClass::Whitespace
+    } else if ch.is_alphanumeric() || ch == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+fn clamp_char_boundary(text: &str, pos: usize) -> usize {
+    let mut i = pos.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn sanitize_single_line(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn prev_char_boundary(text: &str, pos: usize) -> usize {
+    let pos = clamp_char_boundary(text, pos);
+    text[..pos]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(idx, _)| idx)
+}
+
+fn next_char_boundary(text: &str, pos: usize) -> usize {
+    let pos = clamp_char_boundary(text, pos);
+    text[pos..]
+        .chars()
+        .next()
+        .map_or(text.len(), |ch| pos + ch.len_utf8())
+}
+
+fn prev_word_boundary(text: &str, pos: usize) -> usize {
+    let mut cur = clamp_char_boundary(text, pos);
+    while cur > 0 {
+        let prev = prev_char_boundary(text, cur);
+        let ch = text[prev..cur].chars().next().unwrap();
+        if !ch.is_whitespace() {
+            break;
+        }
+        cur = prev;
+    }
+    if cur == 0 {
+        return 0;
+    }
+    let prev = prev_char_boundary(text, cur);
+    let target_class = char_class(text[prev..cur].chars().next().unwrap());
+    cur = prev;
+    while cur > 0 {
+        let p = prev_char_boundary(text, cur);
+        let ch = text[p..cur].chars().next().unwrap();
+        if char_class(ch) != target_class {
+            break;
+        }
+        cur = p;
+    }
+    cur
+}
+
+fn next_word_boundary(text: &str, pos: usize) -> usize {
+    let mut cur = clamp_char_boundary(text, pos);
+    if cur >= text.len() {
+        return text.len();
+    }
+    let first = text[cur..].chars().next().unwrap();
+    let target_class = char_class(first);
+    while cur < text.len() {
+        let ch = text[cur..].chars().next().unwrap();
+        if char_class(ch) != target_class {
+            break;
+        }
+        cur += ch.len_utf8();
+    }
+    if target_class != CharClass::Whitespace {
+        while cur < text.len() {
+            let ch = text[cur..].chars().next().unwrap();
+            if !ch.is_whitespace() {
+                break;
+            }
+            cur += ch.len_utf8();
+        }
+    }
+    cur
+}
+
+fn word_bounds_at(text: &str, pos: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let mut cur = clamp_char_boundary(text, pos);
+    if cur == text.len() {
+        cur = prev_char_boundary(text, cur);
+    }
+    let target_class = char_class(text[cur..].chars().next().unwrap());
+    let mut start = cur;
+    while start > 0 {
+        let p = prev_char_boundary(text, start);
+        let ch = text[p..start].chars().next().unwrap();
+        if char_class(ch) != target_class {
+            break;
+        }
+        start = p;
+    }
+    let mut end = cur;
+    while end < text.len() {
+        let ch = text[end..].chars().next().unwrap();
+        if char_class(ch) != target_class {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    (start, end)
+}
+
+impl TextInputCursor {
+    pub fn clear(&mut self) {
+        self.caret = 0;
+        self.anchor = 0;
+        self.scroll_x = 0.0;
+        self.dragging = false;
+    }
+
+    pub fn clamp(&mut self, text: &str) {
+        self.caret = clamp_char_boundary(text, self.caret);
+        self.anchor = clamp_char_boundary(text, self.anchor);
+    }
+
+    #[must_use]
+    pub fn selection_range(&self, text: &str) -> Option<(usize, usize)> {
+        let a = clamp_char_boundary(text, self.anchor);
+        let b = clamp_char_boundary(text, self.caret);
+        if a == b {
+            None
+        } else {
+            Some((a.min(b), a.max(b)))
+        }
+    }
+
+    #[must_use]
+    pub fn has_selection(&self, text: &str) -> bool {
+        self.selection_range(text).is_some()
+    }
+
+    #[must_use]
+    pub fn selected_text<'a>(&self, text: &'a str) -> Option<&'a str> {
+        let (start, end) = self.selection_range(text)?;
+        Some(&text[start..end])
+    }
+
+    pub fn set_caret(&mut self, text: &str, pos: usize, extend: bool) {
+        let clamped = clamp_char_boundary(text, pos);
+        self.caret = clamped;
+        if !extend {
+            self.anchor = clamped;
+        }
+    }
+
+    pub fn select_all(&mut self, text: &str) {
+        self.anchor = 0;
+        self.caret = text.len();
+    }
+
+    pub fn select_word_at(&mut self, text: &str, pos: usize) {
+        let (start, end) = word_bounds_at(text, pos);
+        self.anchor = start;
+        self.caret = end;
+    }
+
+    pub fn delete_selection(&mut self, text: &mut String) -> bool {
+        let Some((start, end)) = self.selection_range(text) else {
+            return false;
+        };
+        text.replace_range(start..end, "");
+        self.caret = start;
+        self.anchor = start;
+        true
+    }
+
+    pub fn insert_char(&mut self, text: &mut String, ch: char) {
+        self.delete_selection(text);
+        self.caret = clamp_char_boundary(text, self.caret);
+        text.insert(self.caret, ch);
+        self.caret += ch.len_utf8();
+        self.anchor = self.caret;
+    }
+
+    pub fn insert_text(&mut self, text: &mut String, raw: &str) -> bool {
+        let clean = sanitize_single_line(raw);
+        if clean.is_empty() {
+            return false;
+        }
+        self.delete_selection(text);
+        self.caret = clamp_char_boundary(text, self.caret);
+        text.insert_str(self.caret, &clean);
+        self.caret += clean.len();
+        self.anchor = self.caret;
+        true
+    }
+
+    pub fn backspace(&mut self, text: &mut String, by_word: bool) -> bool {
+        if self.delete_selection(text) {
+            return true;
+        }
+        let end = clamp_char_boundary(text, self.caret);
+        if end == 0 {
+            return false;
+        }
+        let start = if by_word {
+            prev_word_boundary(text, end)
+        } else {
+            prev_char_boundary(text, end)
+        };
+        text.replace_range(start..end, "");
+        self.caret = start;
+        self.anchor = start;
+        true
+    }
+
+    pub fn delete(&mut self, text: &mut String, by_word: bool) -> bool {
+        if self.delete_selection(text) {
+            return true;
+        }
+        let start = clamp_char_boundary(text, self.caret);
+        if start >= text.len() {
+            return false;
+        }
+        let end = if by_word {
+            next_word_boundary(text, start)
+        } else {
+            next_char_boundary(text, start)
+        };
+        text.replace_range(start..end, "");
+        self.caret = start;
+        self.anchor = start;
+        true
+    }
+
+    pub fn move_left(&mut self, text: &str, by_word: bool, extend: bool) {
+        if !extend
+            && let Some((start, _)) = self.selection_range(text)
+        {
+            self.caret = start;
+            self.anchor = start;
+            return;
+        }
+        let next = if by_word {
+            prev_word_boundary(text, self.caret)
+        } else {
+            prev_char_boundary(text, self.caret)
+        };
+        self.set_caret(text, next, extend);
+    }
+
+    pub fn move_right(&mut self, text: &str, by_word: bool, extend: bool) {
+        if !extend
+            && let Some((_, end)) = self.selection_range(text)
+        {
+            self.caret = end;
+            self.anchor = end;
+            return;
+        }
+        let next = if by_word {
+            next_word_boundary(text, self.caret)
+        } else {
+            next_char_boundary(text, self.caret)
+        };
+        self.set_caret(text, next, extend);
+    }
+
+    pub fn move_home(&mut self, text: &str, extend: bool) {
+        self.set_caret(text, 0, extend);
+    }
+
+    pub fn move_end(&mut self, text: &str, extend: bool) {
+        self.set_caret(text, text.len(), extend);
+    }
+
+    pub fn ensure_visible(&mut self, caret_x: f32, viewport_w: f32, total_w: f32) {
+        if viewport_w <= 2.0 || total_w <= viewport_w - 2.0 {
+            self.scroll_x = 0.0;
+            return;
+        }
+        if caret_x < self.scroll_x {
+            self.scroll_x = caret_x;
+        } else if caret_x > self.scroll_x + viewport_w - 2.0 {
+            self.scroll_x = caret_x - (viewport_w - 2.0);
+        }
+        let max_scroll = (total_w - viewport_w + 2.0).max(0.0);
+        self.scroll_x = self.scroll_x.clamp(0.0, max_scroll);
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct PopupState {
     pub query: String,
+    pub search_edit: TextInputCursor,
     pub chip: FilterChip,
     pub rows: Vec<PopupRow>,
     pub thumb_dims: HashMap<ClipId, (u32, u32)>,
@@ -2258,6 +2587,20 @@ pub fn popup_search_clear_rect(width: f32) -> RectF {
 }
 
 #[must_use]
+pub fn popup_search_text_rect(width: f32, has_query: bool, always_on_top: bool) -> RectF {
+    let sr = popup_search_rect(width);
+    let right_pad = match (has_query, always_on_top) {
+        (true, true) => 68.0,
+        (true, false) => 30.0,
+        (false, true) => 46.0,
+        (false, false) => 10.0,
+    };
+    let left = sr.left + 10.0;
+    let right = (sr.right - right_pad).max(left + 10.0);
+    RectF::new(left, sr.top, right, sr.bottom)
+}
+
+#[must_use]
 pub fn is_popup_header_drag(width: f32, x: f32, y: f32) -> bool {
     if !(0.0..=POPUP_HEADER_HEIGHT).contains(&y) {
         return false;
@@ -2908,5 +3251,48 @@ mod tests {
         assert_eq!(state.selected_summary(), (2, 4 * 1024 * 1024 + 1024));
         state.toggle_visible();
         assert_eq!(state.selected_summary(), (0, 0));
+    }
+
+    #[test]
+    fn text_input_cursor_handles_selection_words_utf8_and_paste() {
+        let mut text = String::new();
+        let mut ed = TextInputCursor::default();
+        assert!(ed.insert_text(&mut text, "hello\r\nworld\t🦀 foo"));
+        assert_eq!(text, "hello world 🦀 foo");
+        assert_eq!(ed.caret, text.len());
+
+        ed.move_left(&text, true, true);
+        assert_eq!(ed.selected_text(&text), Some("foo"));
+        ed.insert_char(&mut text, '!');
+        assert_eq!(text, "hello world 🦀 !");
+        assert!(!ed.has_selection(&text));
+
+        assert!(ed.backspace(&mut text, true));
+        assert_eq!(text, "hello world 🦀 ");
+        assert!(ed.backspace(&mut text, true));
+        assert_eq!(text, "hello world ");
+
+        ed.move_home(&text, false);
+        ed.move_right(&text, false, true);
+        ed.move_right(&text, false, true);
+        assert_eq!(ed.selected_text(&text), Some("he"));
+        ed.move_left(&text, false, false);
+        assert_eq!(ed.caret, 0);
+        assert!(!ed.has_selection(&text));
+
+        assert!(ed.delete(&mut text, true));
+        assert_eq!(text, "world ");
+
+        ed.select_word_at(&text, 2);
+        assert_eq!(ed.selected_text(&text), Some("world"));
+        ed.select_all(&text);
+        assert_eq!(ed.selected_text(&text), Some("world "));
+
+        ed.ensure_visible(260.0, 100.0, 300.0);
+        assert!((ed.scroll_x - 162.0).abs() < 0.01);
+        ed.ensure_visible(40.0, 100.0, 300.0);
+        assert!((ed.scroll_x - 40.0).abs() < 0.01);
+        ed.ensure_visible(20.0, 300.0, 100.0);
+        assert_eq!(ed.scroll_x, 0.0);
     }
 }

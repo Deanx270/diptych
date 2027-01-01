@@ -11,13 +11,12 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
-    D2D1CreateFactory, ID2D1Bitmap,
-    ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_HIT_TEST_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -29,7 +28,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::core::{PCWSTR, Result as WinResult, w};
+use windows::core::{BOOL, PCWSTR, Result as WinResult, w};
 
 use crate::state::RectF;
 use crate::theme::{ColorRgba, font_sizes};
@@ -408,6 +407,100 @@ pub fn draw_text(
             );
         }
     });
+}
+
+fn utf8_to_utf16_idx(text: &str, byte_pos: usize) -> u32 {
+    let mut bytes = 0usize;
+    let mut units = 0u32;
+    for ch in text.chars() {
+        if bytes >= byte_pos {
+            break;
+        }
+        bytes += ch.len_utf8();
+        units += ch.len_utf16() as u32;
+    }
+    units
+}
+
+fn utf16_to_utf8_idx(text: &str, utf16_pos: u32) -> usize {
+    let mut bytes = 0usize;
+    let mut units = 0u32;
+    for ch in text.chars() {
+        if units >= utf16_pos {
+            break;
+        }
+        let next_units = units + ch.len_utf16() as u32;
+        if next_units > utf16_pos {
+            break;
+        }
+        units = next_units;
+        bytes += ch.len_utf8();
+    }
+    bytes
+}
+
+/// Returns X advance (DIP) of `byte_pos` within single-line `text` using DirectWrite layout metrics.
+#[must_use]
+pub fn caret_x_for_byte(res: &D2dResources, text: &str, byte_pos: usize, style: TextStyle) -> f32 {
+    if text.is_empty() || byte_pos == 0 {
+        return 0.0;
+    }
+    if byte_pos >= text.len() {
+        return measure_text_width(res, text, style);
+    }
+    let fmt = res.format(style);
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let pos16 = utf8_to_utf16_idx(text, byte_pos);
+    // SAFETY: DirectWrite factory, format, and UTF-16 slice are valid for the call duration.
+    unsafe {
+        let Ok(layout) = res.dwrite.CreateTextLayout(&wide, fmt, 8192.0, 64.0) else {
+            return 0.0;
+        };
+        let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        if layout
+            .HitTestTextPosition(pos16, false, &mut x, &mut y, &mut metrics)
+            .is_ok()
+        {
+            x
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Maps a horizontal offset (DIP, relative to text origin) to a UTF-8 byte boundary in `text`.
+#[must_use]
+pub fn byte_for_point_x(res: &D2dResources, text: &str, x: f32, style: TextStyle) -> usize {
+    if text.is_empty() || x <= 0.0 {
+        return 0;
+    }
+    let fmt = res.format(style);
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: DirectWrite factory, format, and UTF-16 slice are valid for the call duration.
+    unsafe {
+        let Ok(layout) = res.dwrite.CreateTextLayout(&wide, fmt, 8192.0, 64.0) else {
+            return text.len();
+        };
+        let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let mut trailing = BOOL(0);
+        let mut inside = BOOL(0);
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        if layout
+            .HitTestPoint(x, 12.0, &mut trailing, &mut inside, &mut metrics)
+            .is_err()
+        {
+            return text.len();
+        }
+        let pos16 = if trailing.as_bool() {
+            metrics.textPosition.saturating_add(metrics.length)
+        } else {
+            metrics.textPosition
+        };
+        utf16_to_utf8_idx(text, pos16)
+    }
 }
 
 /// Measures single-line advance width (including trailing spaces) for caret placement.
