@@ -24,10 +24,11 @@ use diptych_platform_win32::{
     format_hotkey, format_modifier_prefix, has_start_menu_shortcut, is_system_dark_mode,
     list_current_clipboard_formats, parse_global_hotkey, parse_key_combo, pick_folder,
     pick_open_file, position_popup_with_previous, process_name_for_hwnd, read_clipboard_clip,
-    register_global_hotkey, register_taskbar_created_msg, remove_clipboard_listener,
-    resolve_write_format_id, restore_foreground, send_ctrl_v, send_key_combo, set_autostart,
-    set_start_menu_shortcut, set_window_opacity, start_ole_drag, to_wide_null, trim_working_set,
-    unregister_global_hotkey, write_clipboard_formats,
+    read_clipboard_text, register_global_hotkey, register_taskbar_created_msg,
+    remove_clipboard_listener, resolve_write_format_id, restore_foreground, send_ctrl_v,
+    send_key_combo, set_autostart, set_start_menu_shortcut, set_window_opacity, start_ole_drag,
+    to_wide_null, trim_working_set, unregister_global_hotkey, write_clipboard_formats,
+    write_clipboard_text,
 };
 use diptych_store::{StorageQuery, StorageSort};
 use diptych_ui::{
@@ -40,8 +41,9 @@ use diptych_ui::{
     StorageSortChoice, StorageState, TOOLTIP_FOOTER_HEIGHT, TOOLTIP_MAX_IMAGE_H,
     TOOLTIP_MAX_IMAGE_W, TOOLTIP_MAX_TEXT_H, TOOLTIP_MAX_WIDTH, TOOLTIP_MIN_HEIGHT,
     TOOLTIP_MIN_WIDTH, TOOLTIP_PAD, TextStyle, ThemeMode, ThemePalette, TooltipState,
-    apply_dwm_chrome, compute_line_diff, create_bitmap_from_png, is_popup_header_drag,
-    measure_wrapped_text_size, quick_slot_index_for_vk, render_compare, render_popup,
+    apply_dwm_chrome, byte_for_point_x, caret_x_for_byte, compute_line_diff,
+    create_bitmap_from_png, is_popup_header_drag, measure_wrapped_text_size,
+    popup_search_text_rect, quick_slot_index_for_vk, render_compare, render_popup,
     render_properties, render_settings, render_storage, render_tooltip,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
@@ -53,9 +55,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture, SetCapture,
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_HOME, VK_INSERT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RWIN,
-    VK_SHIFT, VK_UP,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_UP, VK_V, VK_X,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
@@ -263,6 +265,8 @@ struct AppState {
     props: PropertiesState,
     compare: CompareState,
     pending_row_drag: Option<PendingRowDrag>,
+    search_dblclk_ms: i64,
+    search_dblclk_x: f32,
     in_drag: bool,
     in_menu: bool,
     pending_format_picker: Option<(ClipId, Vec<(FormatId, String)>)>,
@@ -565,6 +569,8 @@ fn main() {
             props: PropertiesState::default(),
             compare: CompareState::default(),
             pending_row_drag: None,
+            search_dblclk_ms: 0,
+            search_dblclk_x: 0.0,
             in_drag: false,
             in_menu: false,
             pending_format_picker: None,
@@ -1500,6 +1506,7 @@ fn show_popup(state: &mut AppState, mode: PopupAnchorMode) {
         position_popup_with_previous(desired_w, desired_h, mode, state.config.popup_previous_pos());
     state.popup.chip = FilterChip::All;
     state.popup.query.clear();
+    state.popup.search_edit.clear();
     state.popup.selected = 0;
     state.popup.clear_multi_select();
     state.popup.scroll_offset = 0;
@@ -1567,10 +1574,60 @@ fn hide_hover_tooltip(state: &mut AppState) {
     state.tooltip_bmp = None;
 }
 
+fn sync_search_scroll(state: &mut AppState) {
+    let (w, _) = client_size(state.popup_hwnd);
+    let vr = popup_search_text_rect(
+        w,
+        !state.popup.query.is_empty(),
+        state.popup.always_on_top,
+    );
+    state.popup.search_edit.clamp(&state.popup.query);
+    if state.popup.query.is_empty() {
+        state.popup.search_edit.scroll_x = 0.0;
+        return;
+    }
+    let caret_x = caret_x_for_byte(
+        &state.d2d,
+        &state.popup.query,
+        state.popup.search_edit.caret,
+        TextStyle::Input,
+    );
+    let total_w = caret_x_for_byte(
+        &state.d2d,
+        &state.popup.query,
+        state.popup.query.len(),
+        TextStyle::Input,
+    );
+    state
+        .popup
+        .search_edit
+        .ensure_visible(caret_x, vr.width(), total_w);
+}
+
+fn search_byte_at_x(state: &AppState, client_x: f32) -> usize {
+    let (w, _) = client_size(state.popup_hwnd);
+    let vr = popup_search_text_rect(
+        w,
+        !state.popup.query.is_empty(),
+        state.popup.always_on_top,
+    );
+    let local_x = client_x - vr.left + state.popup.search_edit.scroll_x;
+    byte_for_point_x(&state.d2d, &state.popup.query, local_x, TextStyle::Input)
+}
+
+fn on_search_query_changed(state: &mut AppState) {
+    state.popup.selected = 0;
+    state.popup.search_focused = true;
+    sync_search_scroll(state);
+    reset_caret_blink(state);
+    refresh_popup_results(state);
+}
+
 fn hide_popup(state: &mut AppState) {
     hide_hover_tooltip(state);
     state.popup.chip = FilterChip::All;
     state.popup.query.clear();
+    state.popup.search_edit.clear();
     state.popup.selected = 0;
     state.popup.clear_multi_select();
     state.popup.scroll_offset = 0;
@@ -4132,6 +4189,65 @@ unsafe extern "system" fn popup_wnd_proc(
                     }
                     return;
                 }
+                if ctrl && (mods & !MOD_CONTROL & !MOD_SHIFT) == 0 {
+                    match vk {
+                        VK_A if !state.popup.query.is_empty() => {
+                            state.popup.search_edit.select_all(&state.popup.query);
+                            sync_search_scroll(state);
+                            reset_caret_blink(state);
+                            invalidate(state.popup_hwnd);
+                            return;
+                        }
+                        VK_C if state.popup.search_edit.has_selection(&state.popup.query) => {
+                            if let Some(sel) =
+                                state.popup.search_edit.selected_text(&state.popup.query)
+                            {
+                                let _ = write_clipboard_text(state.msg_hwnd, state.registered, sel);
+                            }
+                            return;
+                        }
+                        VK_X => {
+                            if let Some(sel) = state
+                                .popup
+                                .search_edit
+                                .selected_text(&state.popup.query)
+                                .map(str::to_owned)
+                            {
+                                let _ =
+                                    write_clipboard_text(state.msg_hwnd, state.registered, &sel);
+                                state
+                                    .popup
+                                    .search_edit
+                                    .delete_selection(&mut state.popup.query);
+                                on_search_query_changed(state);
+                            }
+                            return;
+                        }
+                        VK_V => {
+                            if let Ok(Some(pasted)) = read_clipboard_text(state.msg_hwnd)
+                                && state
+                                    .popup
+                                    .search_edit
+                                    .insert_text(&mut state.popup.query, &pasted)
+                            {
+                                on_search_query_changed(state);
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if vk == VK_DELETE
+                    && (mods & MOD_ALT) == 0
+                    && (state.popup.search_edit.has_selection(&state.popup.query)
+                        || (!state.popup.query.is_empty()
+                            && (ctrl || state.popup.search_edit.caret < state.popup.query.len())))
+                {
+                    if state.popup.search_edit.delete(&mut state.popup.query, ctrl) {
+                        on_search_query_changed(state);
+                    }
+                    return;
+                }
                 if let Some(action) =
                     match_popup_key_action(&state.config.quick_paste_keys, mods, vk)
                     && execute_popup_key_action(state, action)
@@ -4148,6 +4264,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         invalidate(state.popup_hwnd);
                     } else if !state.popup.query.is_empty() {
                         state.popup.query.clear();
+                        state.popup.search_edit.clear();
                         state.popup.selected = 0;
                         state.popup.search_focused = true;
                         reset_caret_blink(state);
@@ -4155,6 +4272,36 @@ unsafe extern "system" fn popup_wnd_proc(
                     } else {
                         hide_popup(state);
                     }
+                }
+                VK_LEFT if (mods & MOD_ALT) == 0 && !state.popup.query.is_empty() => {
+                    state
+                        .popup
+                        .search_edit
+                        .move_left(&state.popup.query, ctrl, shift);
+                    sync_search_scroll(state);
+                    reset_caret_blink(state);
+                    invalidate(state.popup_hwnd);
+                }
+                VK_RIGHT if (mods & MOD_ALT) == 0 && !state.popup.query.is_empty() => {
+                    state
+                        .popup
+                        .search_edit
+                        .move_right(&state.popup.query, ctrl, shift);
+                    sync_search_scroll(state);
+                    reset_caret_blink(state);
+                    invalidate(state.popup_hwnd);
+                }
+                VK_HOME if !ctrl && !state.popup.query.is_empty() => {
+                    state.popup.search_edit.move_home(&state.popup.query, shift);
+                    sync_search_scroll(state);
+                    reset_caret_blink(state);
+                    invalidate(state.popup_hwnd);
+                }
+                VK_END if !ctrl && !state.popup.query.is_empty() => {
+                    state.popup.search_edit.move_end(&state.popup.query, shift);
+                    sync_search_scroll(state);
+                    reset_caret_blink(state);
+                    invalidate(state.popup_hwnd);
                 }
                 VK_UP => {
                     let (w, h) = client_size(state.popup_hwnd);
@@ -4255,12 +4402,12 @@ unsafe extern "system" fn popup_wnd_proc(
                         state.popup.selected = 0;
                         state.popup.scroll_offset = 0;
                         refresh_popup_results(state);
-                    } else {
-                        state.popup.query.pop();
-                        state.popup.selected = 0;
-                        state.popup.search_focused = true;
-                        reset_caret_blink(state);
-                        refresh_popup_results(state);
+                    } else if state
+                        .popup
+                        .search_edit
+                        .backspace(&mut state.popup.query, ctrl)
+                    {
+                        on_search_query_changed(state);
                     }
                 }
                 _ => {}
@@ -4280,11 +4427,11 @@ unsafe extern "system" fn popup_wnd_proc(
                         reset_caret_blink(state);
                         invalidate(state.popup_hwnd);
                     } else {
-                        state.popup.query.push(ch);
-                        state.popup.selected = 0;
-                        state.popup.search_focused = true;
-                        reset_caret_blink(state);
-                        refresh_popup_results(state);
+                        state
+                            .popup
+                            .search_edit
+                            .insert_char(&mut state.popup.query, ch);
+                        on_search_query_changed(state);
                     }
                 });
             }
@@ -4329,6 +4476,17 @@ unsafe extern "system" fn popup_wnd_proc(
             let mut drag_req = None;
             with_app(|state| {
                 let (w, h) = client_size(state.popup_hwnd);
+                if state.popup.search_edit.dragging {
+                    let pos = search_byte_at_x(state, x);
+                    state
+                        .popup
+                        .search_edit
+                        .set_caret(&state.popup.query, pos, true);
+                    sync_search_scroll(state);
+                    reset_caret_blink(state);
+                    invalidate(state.popup_hwnd);
+                    return;
+                }
                 if state.popup.scrollbar_dragging {
                     if let Some((track, thumb)) = state.popup.scrollbar_metrics(w, h) {
                         let span = (track.height() - thumb.height()).max(1.0);
@@ -4503,7 +4661,11 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_LBUTTONUP => {
             let mut release = false;
             with_app(|state| {
-                if state.popup.scrollbar_dragging {
+                if state.popup.search_edit.dragging {
+                    state.popup.search_edit.dragging = false;
+                    release = true;
+                    invalidate(state.popup_hwnd);
+                } else if state.popup.scrollbar_dragging {
                     state.popup.scrollbar_dragging = false;
                     release = true;
                     invalidate(state.popup_hwnd);
@@ -4531,6 +4693,7 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_CAPTURECHANGED => {
             with_app(|state| {
                 state.pending_row_drag = None;
+                state.popup.search_edit.dragging = false;
                 if state.popup.scrollbar_dragging {
                     state.popup.scrollbar_dragging = false;
                     invalidate(state.popup_hwnd);
@@ -4574,12 +4737,32 @@ unsafe extern "system" fn popup_wnd_proc(
                 if let Some(hit) = state.popup.hit_test(w, h, x, y) {
                     match hit {
                         PopupHit::SearchBox => {
+                            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
                             state.popup.search_focused = true;
+                            let now = now_unix_ms();
+                            if !state.popup.query.is_empty()
+                                && now - state.search_dblclk_ms <= 450
+                                && (x - state.search_dblclk_x).abs() <= 4.0
+                            {
+                                state.popup.search_edit.select_all(&state.popup.query);
+                                state.popup.search_edit.dragging = false;
+                                state.search_dblclk_ms = 0;
+                            } else {
+                                let pos = search_byte_at_x(state, x);
+                                state
+                                    .popup
+                                    .search_edit
+                                    .set_caret(&state.popup.query, pos, shift);
+                                state.popup.search_edit.dragging = true;
+                                capture_scrollbar = true;
+                            }
+                            sync_search_scroll(state);
                             reset_caret_blink(state);
                             invalidate(state.popup_hwnd);
                         }
                         PopupHit::SearchClear => {
                             state.popup.query.clear();
+                            state.popup.search_edit.clear();
                             state.popup.selected = 0;
                             state.popup.search_focused = true;
                             reset_caret_blink(state);
@@ -4772,16 +4955,33 @@ unsafe extern "system" fn popup_wnd_proc(
             with_app(|state| {
                 hide_hover_tooltip(state);
                 let (w, h) = client_size(state.popup_hwnd);
-                if let Some(PopupHit::Row(idx)) = state.popup.hit_test(w, h, x, y)
-                    && let Some(row) = state.popup.rows.get(idx)
-                {
-                    state.worker.send(WorkerJob::PreparePaste {
-                        id: row.id,
-                        plain_text: false,
-                        transform: None,
-                        target_hwnd: state.last_foreground,
-                        update_order: state.config.update_order_on_paste,
-                    });
+                match state.popup.hit_test(w, h, x, y) {
+                    Some(PopupHit::SearchBox) => {
+                        state.popup.search_focused = true;
+                        let pos = search_byte_at_x(state, x);
+                        state
+                            .popup
+                            .search_edit
+                            .select_word_at(&state.popup.query, pos);
+                        state.popup.search_edit.dragging = false;
+                        state.search_dblclk_ms = now_unix_ms();
+                        state.search_dblclk_x = x;
+                        sync_search_scroll(state);
+                        reset_caret_blink(state);
+                        invalidate(state.popup_hwnd);
+                    }
+                    Some(PopupHit::Row(idx)) => {
+                        if let Some(row) = state.popup.rows.get(idx) {
+                            state.worker.send(WorkerJob::PreparePaste {
+                                id: row.id,
+                                plain_text: false,
+                                transform: None,
+                                target_hwnd: state.last_foreground,
+                                update_order: state.config.update_order_on_paste,
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             });
             0
