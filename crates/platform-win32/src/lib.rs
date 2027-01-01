@@ -12,7 +12,8 @@ pub mod window;
 
 pub use clipboard::{
     RegisteredFormats, flush_ole_clipboard, list_current_clipboard_formats, read_clipboard_clip,
-    register_format, resolve_write_format_id, write_clipboard_formats,
+    read_clipboard_text, register_format, resolve_write_format_id, write_clipboard_formats,
+    write_clipboard_text,
 };
 pub use dialog::{pick_folder, pick_open_file};
 pub use drag::{

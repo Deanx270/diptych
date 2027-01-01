@@ -22,6 +22,7 @@ use crate::window::{WindowHandle, process_name_for_hwnd, to_wide_null};
 const OPEN_RETRIES: usize = 3;
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(5);
 const MAX_CLIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SEARCH_PASTE_BYTES: usize = 1024 * 1024;
 const LEGACY_VIEWER_IGNORE: &str = "Clipboard Viewer Ignore";
 
 #[derive(Debug, Clone, Copy)]
@@ -247,6 +248,54 @@ pub fn write_clipboard_formats(
         set_global_format(id, bytes)?;
     }
     Ok(())
+}
+
+pub fn read_clipboard_text(owner: WindowHandle) -> Result<Option<String>, Win32Error> {
+    let _guard = ClipboardGuard::open(owner)?;
+    // SAFETY: Clipboard is held open by `_guard`.
+    if unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT)) } == 0 {
+        return Ok(None);
+    }
+    // SAFETY: Format availability was just checked while clipboard is open.
+    let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT)) } as HGLOBAL;
+    if handle.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: `handle` belongs to the open clipboard.
+    let size = unsafe { GlobalSize(handle) }.min(MAX_SEARCH_PASTE_BYTES);
+    if size < 2 {
+        return Ok(None);
+    }
+    let Some(locked) = GlobalLockGuard::lock(handle) else {
+        return Ok(None);
+    };
+    // SAFETY: `locked.ptr` is valid for at least `size` bytes while locked.
+    let bytes = unsafe { std::slice::from_raw_parts(locked.ptr.cast::<u8>(), size) };
+    let mut units = Vec::with_capacity(size / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(*pair);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    Ok(Some(String::from_utf16_lossy(&units)))
+}
+
+pub fn write_clipboard_text(
+    owner: WindowHandle,
+    registered: RegisteredFormats,
+    text: &str,
+) -> Result<(), Win32Error> {
+    let mut bytes = Vec::with_capacity((text.len() + 1) * 2);
+    for unit in text.encode_utf16().chain(std::iter::once(0)) {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    write_clipboard_formats(
+        owner,
+        registered,
+        &[(FormatId::new(FormatId::UNICODE_TEXT), bytes)],
+    )
 }
 
 pub fn flush_ole_clipboard() {
