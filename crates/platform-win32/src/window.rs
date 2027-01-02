@@ -1,5 +1,8 @@
 use std::fmt;
+use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
+use std::process::Command;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
@@ -18,8 +21,8 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegGetValueW,
-    RegOpenKeyExW, RegSetValueExW, RRF_RT_REG_DWORD,
+    HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+    RRF_RT_REG_DWORD,
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -45,6 +48,7 @@ use crate::error::Win32Error;
 use crate::uia::uia_caret_point;
 
 const DRIVE_FIXED: u32 = 3;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const THEME_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 
@@ -485,7 +489,71 @@ pub fn send_key_combo(modifiers: u32, vk: u16) -> Result<(), Win32Error> {
     Ok(())
 }
 
+/// Configures per-user logon startup via Task Scheduler (`PT0S` delay) to bypass
+/// Explorer's throttled `HKCU\...\Run` queue, and always clears any legacy Run entry.
 pub fn set_autostart(enabled: bool, value_name: &str, exe_path: &Path) -> Result<(), Win32Error> {
+    if value_name.is_empty()
+        || value_name.contains(['\\', '/', ':', '"', '\0'])
+    {
+        return Err(Win32Error::new("TaskSchedulerAutostart", 87));
+    }
+
+    let _ = remove_legacy_run_autostart(value_name);
+
+    if enabled {
+        let user = current_user_id();
+        let xml = build_autostart_task_xml(&user, value_name, exe_path);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "diptych-autostart-{}.xml",
+            std::process::id()
+        ));
+        let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
+        utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in xml.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&tmp_path, &utf16_bytes)
+            .map_err(|e| Win32Error::new("WriteAutostartXml", e.raw_os_error().unwrap_or(1) as u32))?;
+        let status = Command::new("schtasks.exe")
+            .args(["/Create", "/TN", value_name, "/XML"])
+            .arg(&tmp_path)
+            .arg("/F")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = fs::remove_file(&tmp_path);
+        let out = status.map_err(|e| {
+            Win32Error::new("schtasks(/Create)", e.raw_os_error().unwrap_or(1) as u32)
+        })?;
+        if !out.status.success() {
+            return Err(Win32Error::new(
+                "schtasks(/Create)",
+                out.status.code().unwrap_or(1) as u32,
+            ));
+        }
+        Ok(())
+    } else {
+        let out = Command::new("schtasks.exe")
+            .args(["/Delete", "/TN", value_name, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| {
+                Win32Error::new("schtasks(/Delete)", e.raw_os_error().unwrap_or(1) as u32)
+            })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            // `schtasks /Delete` exits 1 when the task does not exist.
+            if !stderr.contains("cannot find") {
+                return Err(Win32Error::new(
+                    "schtasks(/Delete)",
+                    out.status.code().unwrap_or(1) as u32,
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn remove_legacy_run_autostart(value_name: &str) -> Result<(), Win32Error> {
     let subkey = to_wide_null(RUN_SUBKEY);
     let mut hkey = ptr::null_mut();
     // SAFETY: Opens HKCU Run key with `KEY_SET_VALUE` only.
@@ -501,33 +569,96 @@ pub fn set_autostart(enabled: bool, value_name: &str, exe_path: &Path) -> Result
     if status != 0 {
         return Err(Win32Error::new("RegOpenKeyExW", status));
     }
-
     let name = to_wide_null(value_name);
-    let op_status = if enabled {
-        let quoted = format!("\"{}\"", exe_path.display());
-        let data = to_wide_null(&quoted);
-        // SAFETY: `data` is NUL-terminated UTF-16 and byte length matches `size_of_val`.
-        unsafe {
-            RegSetValueExW(
-                hkey,
-                name.as_ptr(),
-                0,
-                REG_SZ,
-                data.as_ptr().cast(),
-                (data.len() * size_of::<u16>()) as u32,
-            )
-        }
-    } else {
-        // SAFETY: Deletes named Run entry if present.
-        unsafe { RegDeleteValueW(hkey, name.as_ptr()) }
-    };
+    // SAFETY: Deletes named Run entry if present.
+    let op_status = unsafe { RegDeleteValueW(hkey, name.as_ptr()) };
     // SAFETY: Always closes the opened registry handle.
     unsafe { RegCloseKey(hkey) };
-
-    if op_status != 0 && (enabled || op_status != 2) {
-        return Err(Win32Error::new("RegistryAutostart", op_status));
+    if op_status != 0 && op_status != 2 {
+        return Err(Win32Error::new("RegDeleteValueW", op_status));
     }
     Ok(())
+}
+
+fn current_user_id() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    if !domain.is_empty() && !user.is_empty() {
+        format!("{domain}\\{user}")
+    } else {
+        user
+    }
+}
+
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn build_autostart_task_xml(user_id: &str, name: &str, exe_path: &Path) -> String {
+    let u = xml_escape(user_id);
+    let desc = xml_escape(&format!("{name} clipboard manager logon startup"));
+    let cmd = xml_escape(&exe_path.display().to_string());
+    let wd = exe_path
+        .parent()
+        .map(|p| xml_escape(&p.display().to_string()))
+        .unwrap_or_default();
+    let wd_tag = if wd.is_empty() {
+        String::new()
+    } else {
+        format!("\n      <WorkingDirectory>{wd}</WorkingDirectory>")
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+  <RegistrationInfo>\n\
+    <Author>{u}</Author>\n\
+    <Description>{desc}</Description>\n\
+  </RegistrationInfo>\n\
+  <Triggers>\n\
+    <LogonTrigger>\n\
+      <Enabled>true</Enabled>\n\
+      <UserId>{u}</UserId>\n\
+      <Delay>PT0S</Delay>\n\
+    </LogonTrigger>\n\
+  </Triggers>\n\
+  <Principals>\n\
+    <Principal id=\"Author\">\n\
+      <UserId>{u}</UserId>\n\
+      <LogonType>InteractiveToken</LogonType>\n\
+      <RunLevel>LeastPrivilege</RunLevel>\n\
+    </Principal>\n\
+  </Principals>\n\
+  <Settings>\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\n\
+    <Enabled>true</Enabled>\n\
+    <Hidden>false</Hidden>\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
+    <Priority>5</Priority>\n\
+  </Settings>\n\
+  <Actions Context=\"Author\">\n\
+    <Exec>\n\
+      <Command>{cmd}</Command>{wd_tag}\n\
+    </Exec>\n\
+  </Actions>\n\
+</Task>"
+    )
 }
 
 pub const TRAY_BALLOON_CLICK: u32 = NIN_BALLOONUSERCLICK;
@@ -709,5 +840,21 @@ mod tests {
         let mut small = [0xFFFFu16; 3];
         write_wide_fixed(&mut small, "a🦀b");
         assert_eq!(small, [u16::from(b'a'), 0, 0]);
+    }
+
+    #[test]
+    fn autostart_task_xml_escapes_paths_and_sets_no_delay_limits() {
+        let xml = build_autostart_task_xml(
+            r"PC\A&B",
+            "Diptych",
+            Path::new(r"C:\Program Files\D&T\diptych.exe"),
+        );
+        assert!(xml.contains("<UserId>PC\\A&amp;B</UserId>"));
+        assert!(xml.contains("<Command>C:\\Program Files\\D&amp;T\\diptych.exe</Command>"));
+        assert!(xml.contains("<WorkingDirectory>C:\\Program Files\\D&amp;T</WorkingDirectory>"));
+        assert!(xml.contains("<Delay>PT0S</Delay>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
     }
 }
