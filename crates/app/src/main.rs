@@ -276,6 +276,7 @@ struct AppState {
     extra_hotkey_status: Vec<String>,
     last_capture_ms: i64,
     taskbar_created_msg: u32,
+    pending_startup_notify: bool,
     undo: UndoQueue,
     worker: WorkerHandle,
     tray: Option<TrayIcon>,
@@ -367,11 +368,7 @@ fn main() {
     let _ole = OleGuard::init();
     cleanup_stale_drag_files();
 
-    if config.autostart
-        && let Ok(exe) = std::env::current_exe()
-    {
-        let _ = set_autostart(true, "Diptych", &exe);
-    }
+    let sync_autostart_exe = config.autostart.then(|| std::env::current_exe().ok()).flatten();
 
     let registered = match RegisteredFormats::register() {
         Ok(r) => r,
@@ -520,7 +517,7 @@ fn main() {
         register_all_hotkeys(msg_hwnd, &config);
 
     let icon = load_app_icon();
-    let should_notify = config.show_startup_notification;
+    let pending_startup_notify = !open_on_start && config.show_startup_notification;
     let tooltip = tray_tooltip(&active_hotkey, hotkey_warning.is_some());
     let tray = TrayIcon::add(msg_hwnd, TRAY_ID, WM_TRAY_CALLBACK, icon, &tooltip).ok();
 
@@ -580,6 +577,7 @@ fn main() {
             extra_hotkey_status,
             last_capture_ms: 0,
             taskbar_created_msg,
+            pending_startup_notify,
             undo: UndoQueue::new(UNDO_GRACE_MS),
             worker,
             tray,
@@ -588,15 +586,14 @@ fn main() {
 
     if open_on_start {
         with_app(|state| show_popup(state, state.config.placement.into()));
-    } else if should_notify {
-        with_app(|state| {
-            let body = startup_notification_body(
-                &state.active_hotkey.label,
-                state.hotkey_warning.is_some(),
-            );
-            if let Some(tray) = state.tray.as_mut() {
-                let _ = tray.show_balloon("Diptych is running", &body, Some(icon));
-            }
+    } else if pending_startup_notify {
+        with_app(|state| maybe_show_startup_notification(state, icon));
+    }
+
+    // Sync logon task off the startup thread so launching the tray stays immediate.
+    if let Some(exe) = sync_autostart_exe {
+        std::thread::spawn(move || {
+            let _ = set_autostart(true, "Diptych", &exe);
         });
     }
 
@@ -930,6 +927,24 @@ fn startup_notification_body(hotkey_label: &str, conflict: bool) -> String {
         format!("{hotkey_label} is already in use — click the tray icon or rebind in Settings.")
     } else {
         format!("Press {hotkey_label} or click the tray icon to open.")
+    }
+}
+
+fn maybe_show_startup_notification(
+    state: &mut AppState,
+    icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+) {
+    if !state.pending_startup_notify {
+        return;
+    }
+    let body =
+        startup_notification_body(&state.active_hotkey.label, state.hotkey_warning.is_some());
+    if let Some(tray) = state.tray.as_mut()
+        && tray
+            .show_balloon("Diptych is running", &body, Some(icon))
+            .is_ok()
+    {
+        state.pending_startup_notify = false;
     }
 }
 
@@ -3801,6 +3816,7 @@ unsafe extern "system" fn msg_wnd_proc(
                     state.tray =
                         TrayIcon::add(state.msg_hwnd, TRAY_ID, WM_TRAY_CALLBACK, icon, &tooltip)
                             .ok();
+                    maybe_show_startup_notification(state, icon);
                     handled = true;
                 }
             });
